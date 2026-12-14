@@ -659,6 +659,24 @@ pub fn set_full_width_columns(columns: f32) {
     FULL_WIDTH_COLUMNS.set(columns);
 }
 
+thread_local! {
+    /// The columns an emoji is drawn in, its advance in the fallback emoji font over the editor font's half-width
+    /// one, as the UI thread measured it (`EditorMetrics::measure`): two columns until it is measured, and never
+    /// under two, so a system without an emoji font keeps the width a terminal grid gives. An emoji font is
+    /// monospaced, so one emoji measures them all. Only a decoration's content box reads this
+    /// (`decoration_types::ContentStyle::text_columns`); the editor's own text keeps upstream's column math,
+    /// which counts an emoji as one column.
+    static EMOJI_COLUMNS: Cell<f32> = const { Cell::new(2.) };
+}
+
+pub fn emoji_columns() -> f32 {
+    EMOJI_COLUMNS.get()
+}
+
+pub fn set_emoji_columns(columns: f32) {
+    EMOJI_COLUMNS.set(columns.max(2.));
+}
+
 /// The char index nearest to x `target` in columns, for a click on the text.
 pub fn column_at_visible(line: &str, target: f32, tab_size: usize) -> usize {
     let (mut visible, mut x) = (0, 0.);

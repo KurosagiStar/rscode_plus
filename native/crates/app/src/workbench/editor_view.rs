@@ -3459,11 +3459,16 @@ impl EditorMetrics {
         let font_id = text_system.resolve_font(&text_font);
         let advance = |c: char| text_system.advance(font_id, px(font_size), c).expect("a monospace font has ASCII glyphs").width.into();
         let max_digit_width = ('0'..='9').map(advance).fold(0., f32::max);
-        // fontMeasurements.ts measures U+FF4D, which the editor font lacks: shaping picks the fallback font.
-        let full_width = "\u{ff4d}";
-        let run = gpui::TextRun { len: full_width.len(), font: text_font, color: gpui::black(), background_color: None, underline: None, strikethrough: None };
-        let full_width_advance = f32::from(text_system.shape_line(full_width.into(), px(font_size), &[run], None).width);
-        crate::editor::set_full_width_columns(full_width_advance / advance('x'));
+        // The editor font lacks the chars below: shaping picks the fallback font for each.
+        let shaped = |text: &'static str| {
+            let run = gpui::TextRun { len: text.len(), font: text_font.clone(), color: gpui::black(), background_color: None, underline: None, strikethrough: None };
+            f32::from(text_system.shape_line(text.into(), px(font_size), &[run], None).width)
+        };
+        // fontMeasurements.ts measures U+FF4D for `typicalFullwidthCharacterWidth`.
+        crate::editor::set_full_width_columns(shaped("\u{ff4d}") / advance('x'));
+        // U+2705 stands in for every emoji, as the emoji font the fallback picks is monospaced; a decoration's
+        // content box takes its width (`decoration_types::ContentStyle::text_columns`).
+        crate::editor::set_emoji_columns(shaped("\u{2705}") / advance('x'));
         let digits = if line_numbers == LineNumbers::Off { 0 } else { line_count.to_string().len().max(min_chars) };
         EditorMetrics { font_family: family, font_weight: weight, font_size, line_height, char_width: advance('x'), line_numbers, line_numbers_width: (digits as f32 * max_digit_width).round(), decorations_width: DECORATIONS_WIDTH, glyph_margin: true }
     }
