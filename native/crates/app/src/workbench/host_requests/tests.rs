@@ -505,3 +505,91 @@ fn open_document_in_another_casing_finds_the_model_in_another_group(cx: &mut Tes
     assert_eq!(opened.unwrap()["path"], file_uri(&dir.join("far.js"))["path"]);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// mainThreadEditors.ts `$tryShowTextDocument` opens the document's model in the column's group also when another
+/// group already shows it: an untitled document, which no disk read can bring back, gets a second editor there.
+#[gpui::test]
+fn an_untitled_document_shown_in_one_column_shows_in_another_too(cx: &mut TestAppContext) {
+    let (_dir, workbench, cx) = workbench_in("untitled-two-columns", cx);
+    let request = |method: &str, args: &[Value], cx: &mut VisualTestContext| workbench.update_in(cx, |workbench, window, cx| workbench.answer_host_request(if method == "$tryCreateDocument" { "MainThreadDocuments" } else { "MainThreadTextEditors" }, method, args, window, cx));
+    let a = request("$tryCreateDocument", &[json!({ "content": "aaa" })], cx).unwrap();
+    request("$tryShowTextDocument", &[a.clone(), json!({ "position": 0, "pinned": true })], cx).unwrap();
+    request("$tryShowTextDocument", &[a.clone(), json!({ "position": 1, "pinned": true })], cx).unwrap();
+    let shown = workbench.read_with(cx, |workbench, _| {
+        workbench.groups_in_grid_order().into_iter().map(|group| workbench.editors.group_tabs(group).0.iter().filter(|editor| editor.document().uri() == a).count()).collect::<Vec<_>>()
+    });
+    assert_eq!(shown, [1, 1]);
+}
+
+/// The host's tab groups as `ExtHostEditorTabs` builds them from what the workbench sent, after the session's first
+/// model (one empty group 0): `$acceptEditorTabModel` replaces them, `$acceptTabOperation` opens, closes, updates or
+/// moves one tab of a group. Labels per group.
+fn host_tab_groups(messages: &[crate::host_sync::HostMessage]) -> Vec<Vec<String>> {
+    let mut groups: Vec<(Value, Vec<Value>)> = vec![(json!(0), Vec::new())];
+    for message in messages {
+        match message.method {
+            "$acceptEditorTabModel" => {
+                groups = message.args[0].as_array().unwrap().iter().map(|group| (group["groupId"].clone(), group["tabs"].as_array().unwrap().clone())).collect();
+            }
+            "$acceptTabOperation" => {
+                let operation = &message.args[0];
+                let tabs = &mut groups.iter_mut().find(|(id, _)| *id == operation["groupId"]).expect("Update Tabs IPC call received before group creation.").1;
+                let index = operation["index"].as_u64().unwrap() as usize;
+                match operation["kind"].as_u64().unwrap() {
+                    0 => tabs.insert(index, operation["tabDto"].clone()),
+                    1 => drop(tabs.remove(index)),
+                    2 => tabs[index] = operation["tabDto"].clone(),
+                    _ => {
+                        let moved = tabs.remove(operation["oldIndex"].as_u64().unwrap() as usize);
+                        tabs.insert(index, moved);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    groups.into_iter().map(|(_, tabs)| tabs.iter().map(|tab| tab["label"].as_str().unwrap().to_owned()).collect()).collect()
+}
+
+/// The harness's `ext-feel` sequence (lib/tabnav.py `column`) on a slow machine: beside a webview in One, two untitled
+/// documents created with text, and textFileEditorTracker.ts's 800ms gone by before the extension shows them with
+/// ViewColumn.Two, creates a webview there and shows the first again. Born dirty, they never turned dirty, so the
+/// tracker opened nothing in One: the workbench's groups and the host's tab model hold them in Two alone.
+#[gpui::test]
+fn untitled_documents_shown_late_in_column_two_open_there_alone(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let theme = load_theme(&[scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), crate::default_settings(), HostSync::new(sender), cx));
+    let request = |proxy: &'static str, method: &str, args: &[Value], cx: &mut VisualTestContext| workbench.update_in(cx, |workbench, window, cx| workbench.answer_host_request(proxy, method, args, window, cx));
+    let panel = |handle: &str, title: &str, column: i64, cx: &mut VisualTestContext| {
+        let init = json!({ "title": title, "panelOptions": { "retainContextWhenHidden": true }, "webviewOptions": { "enableScripts": true } });
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.handle_webview_request("$createWebviewPanel", &[json!({ "id": "harness" }), json!(handle), json!("harness"), init, json!({ "viewColumn": column, "preserveFocus": false })], window, cx)));
+    };
+    panel("h", "Harness", 0, cx);
+    cx.run_until_parked();
+    let lines = |first: &str, line: &str| std::iter::once(first.to_owned()).chain((0..40).map(|i| format!("{line} {i}"))).collect::<Vec<_>>().join("\n");
+    let a = request("MainThreadDocuments", "$tryCreateDocument", &[json!({ "content": lines("aaa", "alpha beta gamma") })], cx).unwrap();
+    let b = request("MainThreadDocuments", "$tryCreateDocument", &[json!({ "content": lines("bbb", "    } else if (value === 0x7f) { return null; }") })], cx).unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(std::time::Duration::from_millis(1000));
+    cx.run_until_parked();
+    let show = |uri: &Value, cx: &mut VisualTestContext| request("MainThreadTextEditors", "$tryShowTextDocument", &[uri.clone(), json!({ "position": 1, "preserveFocus": false, "pinned": true })], cx).unwrap();
+    show(&a, cx);
+    show(&b, cx);
+    panel("w", "W", 1, cx);
+    show(&a, cx);
+    cx.run_until_parked();
+    let name = |editor: &crate::editor::OpenEditor| match editor.document().uri() {
+        uri if uri == a => "aaa",
+        uri if uri == b => "bbb",
+        _ => "webview",
+    };
+    let groups = workbench.read_with(cx, |workbench, _| {
+        workbench.groups_in_grid_order().into_iter().map(|group| workbench.editors.group_tabs(group).0.iter().map(name).collect::<Vec<_>>()).collect::<Vec<_>>()
+    });
+    assert_eq!(groups, [vec!["webview"], vec!["aaa", "bbb", "webview"]]);
+    let sent: Vec<_> = receiver.try_iter().collect();
+    let host = host_tab_groups(&sent);
+    assert_eq!((host.len(), host[0].as_slice(), host[1].len(), host[1][2].as_str()), (2, ["Harness".to_owned()].as_slice(), 3, "W"), "{host:?}");
+}

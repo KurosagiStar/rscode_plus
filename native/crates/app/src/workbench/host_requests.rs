@@ -202,6 +202,7 @@ impl Workbench {
         let model = &mut self.editors.models[index];
         model.text_model_mut().add_host_reference(Instant::now());
         model.text_model_mut().associated_file = scheme == "untitled";
+        self.track_created_model(scheme, path);
         self.editors_changed(cx);
         // `_handleUntitledScheme` ends in `_doCreateUntitled`, which marks the host's document dirty.
         if scheme == "untitled" {
@@ -359,6 +360,7 @@ impl Workbench {
         let uri = document.uri();
         let index = self.editors.open_model(document);
         self.editors.models[index].text_model_mut().add_host_reference(Instant::now());
+        self.track_created_model("untitled", &path);
         self.editors_changed(cx);
         // mainThreadDocuments.ts `_doCreateUntitled` tells the host the new document is dirty, whatever the model says.
         self.host.send("ExtHostDocuments", "$acceptDirtyStateChanged", vec![uri.clone(), json!(true)]);
@@ -459,6 +461,10 @@ impl Workbench {
             // editorGroupView.ts pins a dirty editor when it opens.
             let preview = !pinned && !self.editors.models[index].is_dirty();
             self.editors.show_model(index, preview);
+        } else if let Some(dirty) = self.editors.model(scheme, path).map(OpenEditor::is_dirty) {
+            // Shown in another group (the column names this one): another editor of its model, as an untitled one
+            // has no file to read again.
+            self.editors.open_model_editor(scheme, path, !pinned && !dirty);
         } else if on_disk(scheme) {
             let document = self.read_document(scheme, path).map_err(|error| serialized_error(&format!("Unable to read file '{}' ({error})", path.display())))?;
             self.editors.open(document, !pinned);

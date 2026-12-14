@@ -1661,6 +1661,17 @@ impl EditorGroup {
         self.editors.iter_mut().chain(others).chain(diff_editors).chain(file_editors)
     }
 
+    /// Opens another editor of the model `scheme`/`path` that an editor of another group holds, right of the active
+    /// editor: a resource has one text model, which every group's editor of it edits (`openEditor` of the same input
+    /// in another group). False when no editor holds the model.
+    pub fn open_model_editor(&mut self, scheme: &str, path: &Path, preview: bool) -> bool {
+        let Some(model) = self.model(scheme, path).map(|open| open.model.clone()) else { return false };
+        self.next_model_id += 1;
+        let editor = OpenEditor::of_model(model, preview, self.next_model_id);
+        self.insert(editor, preview);
+        true
+    }
+
     /// Shows the model at `index` of `models` in a new editor.
     pub fn show_model(&mut self, index: usize, preview: bool) {
         let mut editor = self.models.remove(index);
