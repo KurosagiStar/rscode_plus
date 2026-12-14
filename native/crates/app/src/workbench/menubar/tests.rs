@@ -40,7 +40,7 @@ fn command<'a>(menubar: &'a Menubar, menu: &str, id: &str) -> &'a MenuAction {
 
 /// The Preferences menu is a top-level menu on macOS only, for the app menu; elsewhere it is in File.
 fn main_menu_titles() -> Vec<&'static str> {
-    let mut titles = vec!["File", "Edit", "Selection", "View", "Go", "Help"];
+    let mut titles = vec!["File", "Edit", "Selection", "View", "Go", "Terminal", "Help"];
     if matches!(crate::keybindings::OS, crate::keybindings::Os::Macintosh) {
         titles.push("Preferences");
     }
@@ -84,6 +84,23 @@ fn menus_follow_the_reference_order_and_enablement(cx: &mut TestAppContext) {
     assert!(enabled(command(&menubar, "Edit", "editor.action.commentLine")));
 }
 
+/// terminalMenus.ts: the Terminal menu lists the commands the port has.
+#[gpui::test]
+fn the_terminal_menu_lists_the_commands_the_port_has(cx: &mut TestAppContext) {
+    let (workbench, cx) = workbench(None, cx);
+    let menubar = cx.update(|window, cx| workbench.read(cx).menubar(window));
+    // terminalMenus.ts: New Terminal runs without a terminal; Split and New Terminal Window need one open.
+    let (_, terminal) = menubar.menus.iter().find(|(title, _)| title == "Terminal").unwrap();
+    let ids: Vec<&str> = terminal.iter().filter_map(|action| match action {
+        MenuAction::Command { id, .. } => Some(id.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(ids, ["workbench.action.terminal.new", "workbench.action.terminal.split", "workbench.action.terminal.newInNewWindow", "workbench.action.terminal.runActiveFile", "workbench.action.terminal.runSelectedText"], "{ids:?}");
+    assert!(enabled(command(&menubar, "Terminal", "workbench.action.terminal.new")));
+    assert!(!enabled(command(&menubar, "Terminal", "workbench.action.terminal.split")));
+    assert!(!enabled(command(&menubar, "Terminal", "workbench.action.terminal.newInNewWindow")));
+}
+
 #[gpui::test]
 fn an_open_file_enables_save_and_revert(cx: &mut TestAppContext) {
     let file = std::env::temp_dir().join(format!("code-gpui-menubar-{}.txt", std::process::id()));
@@ -118,7 +135,7 @@ fn native_menus_show_keybindings_as_key_equivalents_or_in_the_label(cx: &mut Tes
     let menubar = cx.update(|window, cx| workbench.read(cx).menubar(window));
     let (menus, key_equivalents) = cx.update(|_, cx| native_menus(&menubar, cx));
     let names: Vec<&str> = menus.iter().map(|menu| menu.name.as_ref()).collect();
-    assert_eq!(names, ["RSCode", "File", "Edit", "Selection", "View", "Go", "Window", "Help"]);
+    assert_eq!(names, ["RSCode", "File", "Edit", "Selection", "View", "Go", "Terminal", "Window", "Help"]);
     let MenuItem::Action { name, .. } = &menus[0].items[0] else { panic!("About first") };
     assert_eq!(name.as_ref(), "About RSCode");
     let names: Vec<&str> = menus[0].items.iter().filter_map(|item| match item {

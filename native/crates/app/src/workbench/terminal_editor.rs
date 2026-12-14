@@ -28,6 +28,8 @@ pub(super) enum EditorTarget {
     Side,
     /// `AUX_WINDOW_GROUP`: the group of a new editor window.
     NewWindow,
+    /// `AUX_WINDOW_GROUP` with `auxiliary: { compact: true }`: `newInNewWindow`'s window, which shows no tabs.
+    NewCompactWindow,
 }
 
 pub(super) fn terminal_editor_id(editor: &OpenEditor) -> Option<u32> {
@@ -69,6 +71,12 @@ impl Workbench {
         });
         self.commands.register("workbench.action.createTerminalEditorSide", |workbench, _, window, cx| {
             workbench.create_terminal_editor(None, EditorTarget::Side, window, cx);
+            Outcome::done()
+        });
+        // terminalActions.ts `TerminalCommandId.NewInNewWindow`: `createTerminal` with `AUX_WINDOW_GROUP` and
+        // `auxiliary: { compact: true }`.
+        self.commands.register("workbench.action.terminal.newInNewWindow", |workbench, _, window, cx| {
+            workbench.create_terminal_editor(None, EditorTarget::NewCompactWindow, window, cx);
             Outcome::done()
         });
         self.commands.register("workbench.action.terminal.moveToEditor", |workbench, _, window, cx| {
@@ -140,6 +148,7 @@ impl Workbench {
                 }
             }
             EditorTarget::NewWindow => self.open_empty_editor_window(window, cx),
+            EditorTarget::NewCompactWindow => self.open_compact_editor_window(window, cx),
         }
         self.terminal_view.editor_instances.push(id);
         let document = TextDocument::from_text(TERMINAL_EDITOR_SCHEME, &path, "", "utf8".into(), None, &self.languages, &self.settings.lock().unwrap());

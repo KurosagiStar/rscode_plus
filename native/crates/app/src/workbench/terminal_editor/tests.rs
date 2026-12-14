@@ -106,6 +106,34 @@ fn a_panel_terminal_moves_into_a_new_editor_window(cx: &mut TestAppContext) {
     });
 }
 
+/// terminalActions.ts `TerminalCommandId.NewInNewWindow`: `createTerminal` with `AUX_WINDOW_GROUP` and
+/// `auxiliary: { compact: true }`, so the new window opens compact with the terminal as its only editor.
+#[gpui::test]
+fn new_in_new_window_opens_a_compact_window_with_a_terminal(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let theme = load_theme(&[scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap()], "Dark Modern").unwrap();
+    let dir = std::env::temp_dir().join(format!("code-gpui-terminal-new-in-window-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None)));
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx));
+
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.auxiliary_windows.main_window = Some(window.window_handle());
+        workbench.execute_command("workbench.action.terminal.newInNewWindow", Vec::new(), window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 2);
+    workbench.update(cx, |workbench, _| {
+        let part = workbench.auxiliary_windows.part_ids().next().expect("an editor window opened");
+        assert!(workbench.is_compact_part(part), "the new window is compact");
+        let groups = workbench.part_groups(part);
+        assert_eq!(groups.len(), 1);
+        let id = terminal_editor_id(&workbench.editors.group_tabs(groups[0]).0[0]).expect("the terminal is the window's editor");
+        assert!(workbench.terminal_view.instance(id).is_some(), "the terminal runs");
+    });
+}
+
 /// The icon-picker ui-pair: the reference's search input is 25px from border to border, the icons start below it.
 #[gpui::test]
 fn the_icon_picker_search_is_a_bare_input_box(cx: &mut TestAppContext) {

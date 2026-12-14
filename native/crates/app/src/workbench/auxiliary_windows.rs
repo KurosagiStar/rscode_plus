@@ -167,6 +167,14 @@ impl Workbench {
         self.transfer_to_new_window(Transfer::Nothing, new_window_bounds(window.bounds(), None), cx);
     }
 
+    /// `AUX_WINDOW_GROUP` with `auxiliary: { compact: true }` (`newInNewWindow`): the new window opens compact, its
+    /// group showing no tabs until another editor joins it.
+    pub(super) fn open_compact_editor_window(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.open_empty_editor_window(window, cx);
+        let part = self.part_of_group(self.editors.id).expect("the new part holds the active group");
+        self.set_compact(part, true);
+    }
+
     pub(super) fn is_compact_part(&self, part: u32) -> bool {
         self.auxiliary_windows.windows.iter().any(|window| window.part == part && window.compact.is_some())
     }
