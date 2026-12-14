@@ -74,10 +74,12 @@ Every file of `native/crates` that has `unsafe` code, with what it calls and the
 | `app/src/workbench/menubar.rs` | `NSMenuItem` with a selector | The selectors are ones AppKit answers. Main thread. |
 | `app/src/workbench/process_explorer.rs` | libc `kill`, `sysconf` | The pid is a row of the process list. |
 | `app/src/workbench/terminal_quick_fix.rs` | libc `kill` | The pid is a field of digits from `lsof`, never 0 or negative (`capture_pid`). |
+| `exthost/src/lib.rs` | libc `kill`: SIGTERM to a host process past its grace time | Only the host's own child, not yet reaped, so its pid cannot have been reused. |
 | `exthost/src/main_thread_secret_state/windows.rs` | Credential Manager | Credentials that the system allocates are freed once with `CredFree`. |
 | `exthost/src/pipe.rs` | Named pipes with overlapped I/O | A buffer and its `OVERLAPPED` outlive the operation: the function returns only after the operation ends. |
 | `exthost/src/request/macos.rs` | NSURLSession, CFNetwork proxies and PAC, GSS | Copy-rule objects are released once. The PAC callback writes into a slot that outlives its run loop. |
 | `exthost/src/request/windows.rs` | WinHTTP proxy settings | Strings that WinHTTP allocates are freed once. |
+| `exthost/src/tests.rs` | libc `kill`: whether a test's process is alive, and ending its own `sleep` | Signal 0 only checks that a pid exists; the test signals only the processes it started. |
 
 ## The checks
 

@@ -225,7 +225,7 @@ fn run_extension_host(
             host
         }
     };
-    let _ = status.unbounded_send(format!("{HANDSHAKE_PREFIX}{}", host.child.id()));
+    let _ = status.unbounded_send(format!("{HANDSHAKE_PREFIX}{}", host.pid()));
     let mut session = Session::new(host);
     let folders: Vec<WorkspaceFolder> = workspace.iter().flat_map(|workspace| workspace.folders.clone()).collect();
     let watched = workspace_watches(&folders, &settings.lock().unwrap());
@@ -267,6 +267,11 @@ fn run_extension_host(
             return Ok(());
         }
         session.flush_main_thread();
+        // `stopExtensionHost` sent Terminate: localProcessExtensionHost.ts `disconnect` drops the host's protocol, and
+        // the drop gives the process its grace time.
+        if session.host.terminated() {
+            break;
+        }
         if !session.pump(session.idle_timeout())? {
             break;
         }

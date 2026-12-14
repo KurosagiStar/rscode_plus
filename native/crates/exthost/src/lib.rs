@@ -37,8 +37,9 @@ use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use frame::{Frame, FrameReader, FrameType, encode_frame};
@@ -185,12 +186,91 @@ struct WriterState {
     incoming_id: u32,
 }
 
-/// A started extension host. Dropping it sends Terminate and kills the process.
+/// extensionHostStarter.ts `extensionHostGraceTimeMs`: how long a host sent Terminate has to deactivate its extensions
+/// and exit before it is killed (utilityProcess.ts `WindowUtilityProcess` `windowLifecycleGraceTime`, and the app quit's
+/// `_waitForAllExit(6000)`). The host itself gives `deactivate` at most 5 s (extHostExtensionService.ts `terminate`).
+pub const GRACE_TIME: Duration = Duration::from_millis(6000);
+
+/// Chromium's `base::EnsureProcessTerminated` (kill_posix.cc `BackgroundReaper`): a child still running this long after
+/// SIGTERM gets SIGKILL.
+const KILL_WAIT: Duration = Duration::from_secs(2);
+
+/// A started extension host. Dropping it sends Terminate and returns at once; a thread of its own then gives the
+/// process `GRACE_TIME` to exit, as utilityProcess.ts `waitForExit` does, then kills it (SIGTERM, as Electron's
+/// `UtilityProcess.kill`). Only the host process is signalled: its children (a language server, a CLI) are left to
+/// end on their own when their pipes to it close, as they are under VS Code. `wait_for_exits` waits for them all.
 pub struct ExtensionHost {
-    pub child: Child,
+    /// Taken by the drop's exit thread.
+    child: Option<Child>,
     writer: Arc<Mutex<WriterState>>,
     incoming: Receiver<Incoming>,
     socket_path: PathBuf,
+    terminated: AtomicBool,
+    /// Zero for `silent`'s stand-in process, which never hears Terminate: killed on drop.
+    grace: Duration,
+}
+
+/// The hosts started and not yet exited (or reaped), for `wait_for_exits`.
+static LIVE_HOSTS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+
+fn host_started() {
+    *LIVE_HOSTS.0.lock().unwrap() += 1;
+}
+
+fn host_exited() {
+    let mut live = LIVE_HOSTS.0.lock().unwrap();
+    *live = live.saturating_sub(1);
+    LIVE_HOSTS.1.notify_all();
+}
+
+/// extensionHostStarter.ts `onWillShutdown`: the app quits only once every extension host exited or was killed, so the
+/// extensions' `deactivate` runs. The windows are gone by then; this blocks the caller (main, after the event loop)
+/// for at most `GRACE_TIME` plus the kill's wait.
+pub fn wait_for_exits() {
+    let deadline = Instant::now() + GRACE_TIME + KILL_WAIT + Duration::from_millis(500);
+    let mut live = LIVE_HOSTS.0.lock().unwrap();
+    while *live > 0 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        live = LIVE_HOSTS.1.wait_timeout(live, left).unwrap().0;
+    }
+}
+
+/// True once `child` exited within `timeout`.
+fn exits_within(child: &mut Child, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return true;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(20)));
+    }
+}
+
+/// utilityProcess.ts `waitForExit(maxWaitTimeMs)`: the host has `grace` to exit, then `kill()`, which is SIGTERM to
+/// the process alone on POSIX (Electron's `UtilityProcessWrapper::Kill`, `base::Process::Terminate`) and
+/// TerminateProcess on Windows; Chromium reaps it with SIGKILL after `KILL_WAIT` if it ignored the SIGTERM.
+fn reap(mut child: Child, grace: Duration) {
+    if exits_within(&mut child, grace) {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let pid = libc::pid_t::try_from(child.id()).expect("a pid fits pid_t");
+        // SAFETY: signals our own unreaped child, whose pid cannot have been reused.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        if exits_within(&mut child, KILL_WAIT) {
+            return;
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 pub struct HostOptions<'a> {
@@ -226,15 +306,25 @@ impl ExtensionHost {
             .env("DO_NOT_TRACK", "1")
             .envs(options.extra_env);
         hide_console(&mut command);
-        let child = command.spawn()?;
+        let mut child = command.spawn()?;
 
-        let stream = accept_with_timeout(&mut listener, Duration::from_secs(30))?;
-        let reader_stream = stream.try_clone()?;
+        let accepted = accept_with_timeout(&mut listener, Duration::from_secs(30)).and_then(|stream| Ok((stream.try_clone()?, stream)));
+        let (reader_stream, stream) = match accepted {
+            Ok(streams) => streams,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
+        // From here a failed handshake drops the host, which reaps the process and counts it out.
+        host_started();
+        let child = Some(child);
         let writer = Arc::new(Mutex::new(WriterState { stream, outgoing_id: 0, incoming_id: 0 }));
         let Inbox { sender, receiver: incoming } = options.inbox;
         spawn_reader(reader_stream, writer.clone(), sender);
 
-        let host = ExtensionHost { child, writer, incoming, socket_path };
+        let host = ExtensionHost { child, writer, incoming, socket_path, terminated: AtomicBool::new(false), grace: GRACE_TIME };
         host.expect_one_byte(MESSAGE_READY)?;
         host.send(serde_json::to_vec(init_data)?);
         host.expect_one_byte(MESSAGE_INITIALIZED)?;
@@ -272,7 +362,24 @@ impl ExtensionHost {
 
     /// `MessageType.Terminate`: the host deactivates its extensions (at most 5 s) and exits.
     pub fn terminate(&self) {
-        self.send(vec![MESSAGE_TERMINATE]);
+        if !self.terminated.swap(true, Ordering::Relaxed) {
+            self.send(vec![MESSAGE_TERMINATE]);
+        }
+    }
+
+    /// True once Terminate went out: localProcessExtensionHost.ts `disconnect` drops the host's protocol then.
+    pub fn terminated(&self) -> bool {
+        self.terminated.load(Ordering::Relaxed)
+    }
+
+    /// The host process's id.
+    pub fn pid(&self) -> u32 {
+        self.child.as_ref().expect("the child is taken only on drop").id()
+    }
+
+    /// Waits for the host process to exit (one that closed its socket) and gives its status.
+    pub fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.child.as_mut().expect("the child is taken only on drop").wait()
     }
 
     /// A host that never sends anything, over a socket pair whose other end is `peer`.
@@ -284,17 +391,43 @@ impl ExtensionHost {
         spawn_reader(stream, writer.clone(), sender);
         // Windows has no sleep command: ping waits a second between its 61 echoes.
         let child = if cfg!(windows) { Command::new("ping").args(["-n", "61", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn() } else { Command::new("sleep").arg("60").spawn() };
-        let child = child.unwrap();
-        (ExtensionHost { child, writer, incoming, socket_path: PathBuf::new() }, peer)
+        let child = Some(child.unwrap());
+        (ExtensionHost { child, writer, incoming, socket_path: PathBuf::new(), terminated: AtomicBool::new(false), grace: Duration::ZERO }, peer)
+    }
+}
+
+#[cfg(all(test, unix))]
+impl ExtensionHost {
+    /// A host over `stream` whose process is `child`, started as `start` starts one.
+    fn fake(child: Child, stream: Stream, inbox: Inbox, grace: Duration) -> Self {
+        let writer = Arc::new(Mutex::new(WriterState { stream: stream.try_clone().unwrap(), outgoing_id: 0, incoming_id: 0 }));
+        let Inbox { sender, receiver: incoming } = inbox;
+        spawn_reader(stream, writer.clone(), sender);
+        host_started();
+        ExtensionHost { child: Some(child), writer, incoming, socket_path: PathBuf::new(), terminated: AtomicBool::new(false), grace }
     }
 }
 
 impl Drop for ExtensionHost {
     fn drop(&mut self) {
         self.terminate();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
         let _ = std::fs::remove_file(&self.socket_path);
+        let Some(mut child) = self.child.take() else { return };
+        if self.grace.is_zero() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        // The window's thread (or the session's) goes on at once: the grace runs here, as the main process's
+        // `waitForExit` runs apart from the closed window.
+        let grace = self.grace;
+        std::thread::Builder::new()
+            .name("exthost-exit".into())
+            .spawn(move || {
+                reap(child, grace);
+                host_exited();
+            })
+            .expect("spawn exthost exit thread");
     }
 }
 
@@ -371,7 +504,10 @@ fn accept_with_timeout(listener: &mut Listener, timeout: Duration) -> anyhow::Re
 
 #[cfg(unix)]
 fn unique() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
+
+#[cfg(all(test, unix))]
+mod tests;
