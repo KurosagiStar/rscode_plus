@@ -16,6 +16,17 @@ native/target/release/rscode
 
 `port/tools/package-app` (macOS) and `port/tools/package-linux` make the release app; their headers list the options. Run `port/tools/build-exthost` again after a change to `port/patches/` or `port/product.json`.
 
+### Recover from a Ghostty package hash mismatch on macOS
+
+Older builds can leave AppleDouble entries in Zig's cached Ghostty archives. If Zig reports a hash mismatch for these packages, run the following once from the repository root, then retry the build. The second column of the fetch script's package list is the cache key for each of the five archives.
+
+```sh
+cache=${ZIG_GLOBAL_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/zig}
+awk '/^done <</ {packages=1; next} packages && NF == 2 {print $2}' port/tools/fetch-ghostty-zig-packages |
+  while read -r hash; do rm -f -- "$cache/p/$hash.tar.gz"; done
+port/tools/fetch-ghostty-zig-packages
+```
+
 ## How the code is built
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) is the map: the crates, the processes, the path of a key and of a frame, and the invariants. Read it first.

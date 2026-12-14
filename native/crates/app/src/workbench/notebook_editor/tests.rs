@@ -46,6 +46,21 @@ fn workbench_with_cells(cells: serde_json::Value, cx: &mut TestAppContext) -> (g
     (workbench, cx, receiver)
 }
 
+#[gpui::test]
+fn a_notebook_tab_is_named_by_its_decoded_file_name(cx: &mut TestAppContext) {
+    let (workbench, cx, _) = workbench_with_cells(json!([]), cx);
+    let uri = json!({ "scheme": "file", "authority": "", "path": "/notes/Лабораторна 10.ipynb", "query": "", "fragment": "" });
+    let name = workbench.update_in(cx, |workbench, window, cx| {
+        let key = crate::notebook::uri_string(&uri);
+        workbench.host.notebooks.held.push(key.clone());
+        workbench.add_notebook(uri.clone(), "jupyter-notebook", &json!({ "cells": [], "metadata": {} }), false, cx);
+        workbench.show_notebook(&key, &json!({}), window, cx).unwrap();
+        workbench.host.notebooks.held.clear();
+        workbench.editor_name(workbench.editors.active_tab().unwrap())
+    });
+    assert_eq!(name, "Лабораторна 10.ipynb");
+}
+
 fn run(workbench: &gpui::Entity<Workbench>, id: &str, cx: &mut VisualTestContext) {
     let args = match id {
         "type" => vec![json!({ "text": "1" })],

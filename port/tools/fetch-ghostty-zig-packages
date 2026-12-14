@@ -12,7 +12,7 @@ while read -r name hash; do
   work=$(mktemp -d)
   mkdir "$work/$hash"
   curl -fsSL "https://deps.files.ghostty.org/$name.tar.gz" | tar xz -C "$work/$hash" --strip-components=1
-  tar czf "$cache/p/$hash.tar.gz" -C "$work" "$hash"
+  COPYFILE_DISABLE=1 tar czf "$cache/p/$hash.tar.gz" -C "$work" "$hash"
   rm -rf "$work"
 done <<'EOF'
 aro-d0c8c4d9c55daa7ef6e40cf0f630a5b5e900989b aro-0.0.0-JSD1QtuBNwCASyBtNF3pqTl_W3oAJQGEVyFAtrBSE_Pa

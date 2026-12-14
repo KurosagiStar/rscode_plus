@@ -103,6 +103,23 @@ mod tests {
         assert_eq!(files::provider_code(&stat(&settings, &resource, None).unwrap_err()), FILE_NOT_FOUND);
     }
 
+    /// extensionsFileTemplate.ts `ExtensionsConfigurationSchemaId`: configuration-editing's jsonValidation names it for
+    /// `.vscode/extensions.json`, whose language server stats it before reading.
+    #[test]
+    fn the_extensions_file_schema_is_stated_and_read() {
+        let settings = Settings::load(Registry::with_extensions(&[]), PathBuf::from("/nonexistent/User"), None);
+        let resource = Resource { scheme: "vscode".into(), authority: "schemas".into(), path: "/extensions".into(), query: String::new() };
+        assert_eq!(stat(&settings, &resource, None).unwrap().file_type, FILE);
+        let schema: serde_json::Value = serde_json::from_slice(&read_file(&settings, &resource, None).unwrap()).unwrap();
+        assert_eq!(schema["id"], "vscode://schemas/extensions");
+        assert_eq!(schema["additionalProperties"], false);
+        // getCompressedContent turns the two identical `items` subschemas into one definition.
+        assert_eq!(schema["properties"]["recommendations"]["items"]["$ref"], "#/$defs/_0");
+        assert_eq!(schema["properties"]["unwantedRecommendations"]["items"]["$ref"], "#/$defs/_0");
+        assert_eq!(schema["$defs"]["_0"]["pattern"], "^([a-z0-9A-Z][a-z0-9-A-Z]*)\\.([a-z0-9A-Z][a-z0-9-A-Z]*)$");
+        assert!(schema["properties"]["unwantedRecommendations"].is_object());
+    }
+
     #[test]
     fn an_extension_s_contributions_change_the_schemas_it_extends() {
         let mut settings = Settings::load(Registry::with_extensions(&[]), PathBuf::from("/nonexistent/User"), None);
