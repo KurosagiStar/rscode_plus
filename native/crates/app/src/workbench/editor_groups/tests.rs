@@ -903,3 +903,47 @@ fn closing_the_breakpoint_widget_in_another_group_removes_its_zone(cx: &mut Test
     assert_eq!(workbench.read_with(cx, |workbench, _| zones(workbench)), 0);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// multiEditorTabsControl.ts `registerTabListeners`: a tab's editor opens on the press (MOUSE_DOWN), before the button
+/// is released; a drag from that press still moves the tab, and a press on the tab's close action opens nothing.
+#[gpui::test]
+fn a_tab_opens_its_editor_on_the_press(cx: &mut TestAppContext) {
+    use gpui::{MouseButton, px};
+    let (_dir, workbench, cx) = workbench_with("tab-press", &["a.txt", "b.txt", "c.txt"], cx);
+    let none = gpui::Modifiers::none();
+    let active = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().name());
+    let tabs = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.editors.editors.iter().map(|editor| editor.document().name()).collect::<Vec<_>>());
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert_eq!(active(cx), "c.txt");
+    let first = cx.debug_bounds("tab-name-0").expect("the first tab").center();
+    cx.simulate_mouse_down(first, MouseButton::Left, none);
+    assert_eq!(active(cx), "a.txt", "the press opens the editor, the button still held");
+    cx.simulate_mouse_up(first, MouseButton::Left, none);
+    assert_eq!(active(cx), "a.txt");
+
+    // A drag from the press: the pressed tab is active at once and moves after the last tab.
+    cx.update(|window, cx| drop(window.draw(cx)));
+    let second = cx.debug_bounds("tab-name-1").expect("the second tab").center();
+    let third = cx.debug_bounds("tab-name-2").expect("the third tab");
+    cx.simulate_mouse_down(second, MouseButton::Left, none);
+    assert_eq!(active(cx), "b.txt");
+    cx.simulate_mouse_move(second + gpui::point(px(10.), px(0.)), MouseButton::Left, none);
+    let target = third.center() + gpui::point(px(3.), px(0.));
+    cx.simulate_mouse_move(target, MouseButton::Left, none);
+    cx.simulate_mouse_up(target, MouseButton::Left, none);
+    cx.run_until_parked();
+    assert_eq!(tabs(cx), ["a.txt", "c.txt", "b.txt"], "the drag moved the pressed tab");
+    assert_eq!(active(cx), "b.txt");
+
+    // The close action of an inactive tab closes it and leaves the active editor.
+    cx.update(|window, cx| drop(window.draw(cx)));
+    let close = cx.debug_bounds("tab-action-0").expect("the first tab's close action").center();
+    cx.simulate_mouse_move(close, None, none);
+    cx.update(|window, cx| drop(window.draw(cx)));
+    cx.simulate_mouse_down(close, MouseButton::Left, none);
+    assert_eq!(active(cx), "b.txt", "a press on the close action opens nothing");
+    cx.simulate_mouse_up(close, MouseButton::Left, none);
+    cx.run_until_parked();
+    assert_eq!(tabs(cx), ["c.txt", "b.txt"]);
+    assert_eq!(active(cx), "b.txt");
+}

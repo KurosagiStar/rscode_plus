@@ -771,6 +771,8 @@ impl Workbench {
             .child(action_icon_of(action_icon).absolute().top_0().left_0().invisible().group_hover(action_group, |icon| icon.visible()))
             // The tab's ActionBar has no hover delegate, so it makes an instant one (actionbar.ts).
             .when(sticky, |close| close.child(self.hover_target(("tab-unpin-hover", index), super::hover::HoverContent::Text("Unpin Editor".into()), super::hover::HoverOptions::managed())))
+            // `originatesFromTabActionBar`: a press on the action neither opens the tab's editor nor starts its drag.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |workbench, _, window, cx| {
                 cx.stop_propagation();
                 match sticky {
@@ -817,16 +819,22 @@ impl Workbench {
             .children(lock)
             .children(badge)
             .map(|tab| self.tab_drag_and_drop(tab, self.editors.id, index, cx))
+            // multiEditorTabsControl.ts `registerTabListeners`: the tab's editor opens on MOUSE_DOWN, not on the
+            // click; a drag that starts from that press moves the tab that is active by then.
+            .on_mouse_down(MouseButton::Left, cx.listener(move |workbench, _: &MouseDownEvent, _, cx| {
+                workbench.editors.activate(index);
+                workbench.editors_changed(cx);
+            }))
             .on_click(cx.listener(move |workbench, event: &gpui::ClickEvent, window, cx| {
                 // Enter or Space on the focused tab opens its editor with the focus.
                 if event.is_keyboard() {
                     return workbench.focus_group(workbench.editors.id, window, cx);
                 }
-                workbench.editors.activate(index);
+                // The press opened the editor already; a double click pins it (`DBLCLICK`).
                 if event.click_count() == 2 {
                     workbench.editors.pin(index);
+                    workbench.editors_changed(cx);
                 }
-                workbench.editors_changed(cx);
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
