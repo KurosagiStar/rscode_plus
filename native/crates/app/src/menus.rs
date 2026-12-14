@@ -165,6 +165,8 @@ pub enum MenuId {
     DebugCallStackToolbar,
     /// `MenuId.DebugCallStackContext`: a Call Stack row's context menu.
     DebugCallStackContext,
+    /// `MenuId.ProblemsPanelContext`: a Problems row's context menu.
+    ProblemsPanelContext,
     /// `MenuId.DebugVariablesContext`: a Variables row's context menu.
     DebugVariablesContext,
     /// `MenuId.DebugWatchContext`: a Watch row's context menu.
@@ -538,6 +540,10 @@ const WORKBENCH_MENUS: &[Row] = &[
     (MenuId::DebugCallStackContext, None, "workbench.action.debug.restartFrame", "Restart Frame", "navigation", 10., Some("callStackItemType == 'stackFrame' && restartFrameSupported"), Some("stackFrameSupportsRestart")),
     (MenuId::DebugCallStackContext, None, "debug.copyStackTrace", "Copy Call Stack", "3_modification", 20., Some("callStackItemType == 'stackFrame'"), None),
     (MenuId::DebugCallStackContext, None, "debug.action.openDisassemblyView", "Open Disassembly View", "z_commands", 50., Some("inDebugMode && debugState == 'stopped' && callStackItemType == 'stackFrame' && disassembleRequestSupported"), Some("focusedStackFrameHasInstructionReference")),
+    // markers.contribution.ts: Copy over the tree, Copy Message over a marker, and Copy Message over a related information.
+    (MenuId::ProblemsPanelContext, None, "problems.action.copy", "Copy", "navigation", 0., Some("focusedView == 'workbench.panel.markers.view' && problemsVisibility && !relatedInformationFocus"), None),
+    (MenuId::ProblemsPanelContext, None, "problems.action.copyMessage", "Copy Message", "navigation", 0., Some("problemFocus"), None),
+    (MenuId::ProblemsPanelContext, None, "problems.action.copyRelatedInformationMessage", "Copy Message", "navigation", 0., Some("relatedInformationFocus"), None),
     // debugToolBar.ts `registerDebugToolBarItem`; Stop and Disconnect get their alts in `workbench_menus`.
     (MenuId::DebugToolBar, None, "workbench.action.debug.continue", "Continue", "navigation", 10., Some("debugState == 'stopped'"), None),
     (MenuId::DebugToolBar, None, "workbench.action.debug.pause", "Pause", "navigation", 10., Some("debugState != 'stopped'"), Some("debugState == 'running' && !focusedSessionIsNoDebug")),
