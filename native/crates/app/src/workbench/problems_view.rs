@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{Bounds, Context, Div, FocusHandle, KeyDownEvent, Pixels, Task, Window, div, prelude::*, px};
+use gpui::{Bounds, Context, Div, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Task, Window, div, prelude::*, px};
 use serde_json::{Value, json};
 
 use super::Workbench;
@@ -22,7 +22,7 @@ use crate::history::HistoryNavigator;
 use crate::input_box::InputBox;
 use crate::markers::{ERROR, INFO, Marker, ReadOptions, WARNING};
 use crate::markers_filter::{FilesExclude, FilterOptions, Highlights, Visibility, filter_marker, filter_related, filter_resource, marker_code, marker_lines};
-use crate::menus::MenuAction;
+use crate::menus::{MenuAction, MenuId, menu_group_actions};
 
 /// markers.ts `Markers.MARKERS_CONTAINER_ID` and `MARKERS_VIEW_ID`.
 pub const MARKERS_CONTAINER_ID: &str = "workbench.panel.markers";
@@ -560,6 +560,34 @@ impl Workbench {
         true
     }
 
+    /// markersView.ts `onContextMenu` shows `MenuId.ProblemsPanelContext`: a row outside the selection is selected first
+    /// (listWidget.ts focuses the right-clicked row), then the menu's rows whose `when` holds for it. markersView.ts
+    /// `getMenuActions` puts the marker's quick fixes before them; the port shows them from the light bulb only.
+    fn show_problems_context_menu(&mut self, row: &Row, position: gpui::Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        window.focus(&self.problems_focus, cx);
+        if !self.problems.selection.contains(row) {
+            self.select_problems_row(Some(row.clone()), cx);
+        } else {
+            self.problems.selected = Some(row.clone());
+        }
+        // The focus is on the tree once this frame is drawn, so the keys `problems_context` sets from it are set for the row.
+        let mut context = self.key_context(window);
+        context.insert("focusedView".into(), json!(MARKERS_VIEW_ID));
+        context.insert("problemFocus".into(), json!(matches!(row, Row::Marker(..))));
+        context.insert("relatedInformationFocus".into(), json!(matches!(row, Row::Related(..))));
+        let actions = menu_group_actions(&self.menus, MenuId::ProblemsPanelContext, &context, |_| true);
+        self.show_context_menu_actions(actions, &context, Bounds::new(position, Default::default()), Vec::new(), window, cx);
+    }
+
+    /// The table's right-click: its row is the marker's, the marker's index among its resource's as the tree's.
+    pub(super) fn show_problems_marker_context_menu(&mut self, marker: &Arc<Marker>, position: gpui::Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let resources = self.problems_resources();
+        let Some(resource) = resources.iter().find(|resource| resource.resource == marker.resource) else { return };
+        let Some(index) = resource.markers.iter().position(|known| Arc::ptr_eq(known, marker)) else { return };
+        self.show_problems_context_menu(&Row::Marker(resource.resource.clone(), index), position, window, cx);
+    }
+
     /// A click on a marker or related information row: selects it and opens its range, beside the active group with
     /// Ctrl, Cmd or Alt held (listService.ts `onPointer` `sideBySide`).
     fn problems_row_clicked(&mut self, row: Row, modifiers: gpui::Modifiers, window: &mut Window, cx: &mut Context<Self>) {
@@ -920,6 +948,10 @@ impl Workbench {
                     // `updateCount`: the visible markers.
                     .child(shown.markers.len().to_string()),
             )
+            .on_mouse_down(MouseButton::Right, {
+                let row = Row::Resource(key.clone());
+                cx.listener(move |workbench, event: &MouseDownEvent, window, cx| workbench.show_problems_context_menu(&row, event.position, window, cx))
+            })
             .on_click(cx.listener(move |workbench, event: &gpui::ClickEvent, _, cx| {
                 if workbench.problems_selection_click(&Row::Resource(key.clone()), event.modifiers(), cx) {
                     return;
@@ -1054,6 +1086,10 @@ impl Workbench {
                 }
             }))
             .child(div().flex_1().min_w_0().flex().flex_col().child(first).children(rest))
+            .on_mouse_down(MouseButton::Right, {
+                let row = Row::Marker(selected_key.0.clone(), selected_key.1);
+                cx.listener(move |workbench, event: &MouseDownEvent, window, cx| workbench.show_problems_context_menu(&row, event.position, window, cx))
+            })
             .on_click(cx.listener(move |workbench, event: &gpui::ClickEvent, window, cx| {
                 workbench.problems_row_clicked(Row::Marker(selected_key.0.clone(), selected_key.1), event.modifiers(), window, cx);
             }))
@@ -1080,6 +1116,10 @@ impl Workbench {
             .child(div().ml(px(4.)).opacity(0.7).flex_none().child(format!("[Ln {}, Col {}]", related["startLineNumber"], related["startColumn"])))
             .child(div().opacity(0.7).pr(px(4.)).flex_none().child(":"))
             .child(self.filter_match(&message, &highlights.message))
+            .on_mouse_down(MouseButton::Right, {
+                let row = row.clone();
+                cx.listener(move |workbench, event: &MouseDownEvent, window, cx| workbench.show_problems_context_menu(&row, event.position, window, cx))
+            })
             .on_click(cx.listener(move |workbench, event: &gpui::ClickEvent, window, cx| {
                 workbench.problems_row_clicked(row.clone(), event.modifiers(), window, cx);
             }))

@@ -164,6 +164,7 @@ impl Workbench {
         let target = json!({ "resource": crate::debug::uri_from_string(&marker.resource), "startLineNumber": marker.start_line, "startColumn": marker.start_column });
         div()
             .id(("problems-table-row", index))
+            .debug_selector(|| format!("problems-table-row-{index}"))
             .h(px(ROW_HEIGHT))
             .flex_none()
             .flex()
@@ -178,6 +179,12 @@ impl Workbench {
             .child(cell(columns[2]).child(highlighted(&marker.message, &item.message, highlight)))
             .child(cell(columns[3]).child(highlighted(&item.file, &item.file_matches, highlight).flex_none()).child(div().ml(px(6.)).opacity(0.7).min_w_0().truncate().child(format!("[Ln {}, Col {}]", marker.start_line, marker.start_column))))
             .child(cell(columns[4]).child(highlighted(marker.source.as_deref().unwrap_or_default(), &item.source, highlight)))
+            .on_mouse_down(MouseButton::Right, {
+                let marker = marker.clone();
+                cx.listener(move |workbench, event: &MouseDownEvent, window, cx| {
+                    workbench.show_problems_marker_context_menu(&marker, event.position, window, cx);
+                })
+            })
             .on_click(cx.listener(move |workbench, _, window, cx| workbench.open_marker_related(&target, window, cx)))
             .into_any_element()
     }
