@@ -1243,6 +1243,54 @@ mod tests {
         });
     }
 
+    /// markers.contribution.ts `MenuId.ProblemsPanelContext`: a right-click on a row selects it and shows Copy (the tree is
+    /// visible) and, on a marker, Copy Message; Copy Message copies the message, Copy the marker as markersModel.ts
+    /// `Marker.toString` does, in a list.
+    #[gpui::test]
+    fn right_clicking_a_row_shows_the_problems_context_menu(cx: &mut gpui::TestAppContext) {
+        use crate::workbench::goto_symbol::tests::{open, run};
+        let (workbench, cx, _, _) = open(cx, "problems-context-menu", "one\ntwo\n");
+        workbench.update(cx, |workbench, cx| {
+            let resource = workbench.editors.active().unwrap().document().uri_string();
+            let marker = |line: usize| json!({ "severity": ERROR, "message": format!("bad {line}"), "startLineNumber": line, "startColumn": 1, "endLineNumber": line, "endColumn": 2 });
+            workbench.diagnostics.service.change_one("test", &resource, &[marker(1), marker(2)], false);
+            cx.notify();
+        });
+        run(&workbench, cx, "workbench.actions.view.problems");
+        let titles = |cx: &mut gpui::VisualTestContext| {
+            workbench.read_with(cx, |workbench, _| match &workbench.context_menu {
+                Some(menu) => menu.levels[0].actions.iter().map(|action| match action {
+                    MenuAction::Command { title, .. } => title.clone(),
+                    _ => "---".into(),
+                }).collect::<Vec<_>>(),
+                None => Vec::new(),
+            })
+        };
+        let right_click = |selector: &'static str, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| drop(window.draw(cx)));
+            let bounds = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is drawn"));
+            cx.simulate_mouse_down(bounds.center(), gpui::MouseButton::Right, gpui::Modifiers::none());
+            cx.simulate_mouse_up(bounds.center(), gpui::MouseButton::Right, gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+        right_click("problems-resource-row", cx);
+        assert_eq!(titles(cx), ["Copy"]);
+        cx.simulate_keystrokes("escape");
+        right_click("problems-marker-1", cx);
+        assert_eq!(titles(cx), ["Copy", "Copy Message"]);
+        assert_eq!(workbench.read_with(cx, |workbench, _| workbench.problems.selected.clone()), Some(Row::Marker(workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().uri_string()), 1)));
+        run(&workbench, cx, "problems.action.copyMessage");
+        assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).unwrap(), "bad 2", "the menu acts on the right-clicked row, not the first");
+        cx.simulate_keystrokes("escape");
+        // The table has no tree: Copy is left out.
+        workbench.update(cx, |workbench, cx| {
+            workbench.problems.table = Some(true);
+            cx.notify();
+        });
+        right_click("problems-table-row-0", cx);
+        assert_eq!(titles(cx), ["Copy Message"]);
+    }
+
     /// listWidget.ts `style`: the focused tree outlines its focused row, not the selected ones; abstractTree.ts draws
     /// the indent guides.
     #[gpui::test]
