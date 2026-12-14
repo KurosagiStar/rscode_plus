@@ -560,22 +560,18 @@ impl Workbench {
         true
     }
 
-    /// markersView.ts `onContextMenu` shows `MenuId.ProblemsPanelContext`: a row outside the selection is selected first
-    /// (listWidget.ts focuses the right-clicked row), then the menu's rows whose `when` holds for it. markersView.ts
+    /// markersView.ts `onContextMenu` shows `MenuId.ProblemsPanelContext`: the right-clicked row only takes the focus, the
+    /// selection stays (listWidget.ts `MouseController.onContextMenu` `setFocus`), then the menu's rows whose `when` holds for it. markersView.ts
     /// `getMenuActions` puts the marker's quick fixes before them; the port shows them from the light bulb only.
     fn show_problems_context_menu(&mut self, row: &Row, position: gpui::Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
         window.focus(&self.problems_focus, cx);
-        if !self.problems.selection.contains(row) {
-            self.select_problems_row(Some(row.clone()), cx);
-        } else {
-            self.problems.selected = Some(row.clone());
+        if let Some(marker) = self.problems_row_marker(row) {
+            self.show_problems_light_bulb(&marker, cx);
         }
-        // The focus is on the tree once this frame is drawn, so the keys `problems_context` sets from it are set for the row.
-        let mut context = self.key_context(window);
-        context.insert("focusedView".into(), json!(MARKERS_VIEW_ID));
-        context.insert("problemFocus".into(), json!(matches!(row, Row::Marker(..))));
-        context.insert("relatedInformationFocus".into(), json!(matches!(row, Row::Related(..))));
+        self.problems.selected = Some(row.clone());
+        cx.notify();
+        let context = self.key_context(window);
         let actions = menu_group_actions(&self.menus, MenuId::ProblemsPanelContext, &context, |_| true);
         self.show_context_menu_actions(actions, &context, Bounds::new(position, Default::default()), Vec::new(), window, cx);
     }
