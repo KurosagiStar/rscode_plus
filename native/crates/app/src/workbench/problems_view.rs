@@ -1108,6 +1108,7 @@ impl Workbench {
             .pr(px(6.))
             .cursor_pointer()
             .whitespace_nowrap()
+            .debug_selector(|| "problems-related-row".into())
             .child(self.filter_match(&basename, &highlights.uri).flex_none())
             .child(div().ml(px(4.)).opacity(0.7).flex_none().child(format!("[Ln {}, Col {}]", related["startLineNumber"], related["startColumn"])))
             .child(div().opacity(0.7).pr(px(4.)).flex_none().child(":"))
@@ -1239,7 +1240,7 @@ mod tests {
         });
     }
 
-    /// markers.contribution.ts `MenuId.ProblemsPanelContext`: a right-click on a row selects it and shows Copy (the tree is
+    /// markers.contribution.ts `MenuId.ProblemsPanelContext`: a right-click on a row focuses it and shows Copy (the tree is
     /// visible) and, on a marker, Copy Message; Copy Message copies the message, Copy the marker as markersModel.ts
     /// `Marker.toString` does, in a list.
     #[gpui::test]
@@ -1249,7 +1250,10 @@ mod tests {
         workbench.update(cx, |workbench, cx| {
             let resource = workbench.editors.active().unwrap().document().uri_string();
             let marker = |line: usize| json!({ "severity": ERROR, "message": format!("bad {line}"), "startLineNumber": line, "startColumn": 1, "endLineNumber": line, "endColumn": 2 });
-            workbench.diagnostics.service.change_one("test", &resource, &[marker(1), marker(2)], false);
+            let related = json!([{ "resource": { "scheme": "file", "path": "/w/other.ts" }, "message": "declared here", "startLineNumber": 4, "startColumn": 2, "endLineNumber": 4, "endColumn": 5 }]);
+            let mut second = marker(2);
+            second["relatedInformation"] = related;
+            workbench.diagnostics.service.change_one("test", &resource, &[marker(1), second], false);
             cx.notify();
         });
         run(&workbench, cx, "workbench.actions.view.problems");
@@ -1272,11 +1276,21 @@ mod tests {
         right_click("problems-resource-row", cx);
         assert_eq!(titles(cx), ["Copy"]);
         cx.simulate_keystrokes("escape");
+        let resource = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().uri_string());
+        workbench.update(cx, |workbench, _| workbench.problems.selection = vec![Row::Marker(resource.clone(), 0)]);
         right_click("problems-marker-1", cx);
         assert_eq!(titles(cx), ["Copy", "Copy Message"]);
-        assert_eq!(workbench.read_with(cx, |workbench, _| workbench.problems.selected.clone()), Some(Row::Marker(workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().uri_string()), 1)));
+        workbench.read_with(cx, |workbench, _| {
+            assert_eq!(workbench.problems.selected, Some(Row::Marker(resource.clone(), 1)), "the right-clicked row takes the focus");
+            assert_eq!(workbench.problems.selection, [Row::Marker(resource.clone(), 0)], "the selection stays");
+        });
         run(&workbench, cx, "problems.action.copyMessage");
         assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()).unwrap(), "bad 2", "the menu acts on the right-clicked row, not the first");
+        cx.simulate_keystrokes("escape");
+        // A related information row: no Copy, and its own Copy Message.
+        right_click("problems-related-row", cx);
+        assert_eq!(titles(cx), ["Copy Message"]);
+        assert_eq!(workbench.read_with(cx, |workbench, _| workbench.problems.selected.clone()), Some(Row::Related(resource.clone(), 1, 0)));
         cx.simulate_keystrokes("escape");
         // The table has no tree: Copy is left out.
         workbench.update(cx, |workbench, cx| {
