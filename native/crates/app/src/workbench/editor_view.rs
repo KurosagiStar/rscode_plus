@@ -1810,8 +1810,14 @@ impl Workbench {
             drop(document);
             editor.saw_line_width(width);
         }
+        let model_id = editor.model_id;
+        let before_scroll = editor.scroll;
         let moved = editor.set_scroll(editor.scroll.top, editor.scroll.left, viewport);
+        let after_scroll = editor.scroll;
         let widened = editor.scroll_width(viewport) != scroll_width;
+        if moved {
+            self.record_clamped_diff_scroll(model_id, before_scroll, after_scroll);
+        }
         if (resized || moved) && self.editors.drawn.is_none() {
             self.host.send_visible_ranges(&self.editors);
         }

@@ -542,3 +542,81 @@ fn a_press_on_a_fill_zone_places_the_cursor_around_it(cx: &mut TestAppContext) {
     assert_eq!(press(3.75), ("a.txt".to_string(), crate::editor::Position::new(3, 0), true));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Regression for #477: scrolling right on a longer modified line must not snap back when the shorter
+/// original side clamps `scroll.left` to 0, and vertical scrolling on one side must keep the other's `left`.
+#[gpui::test]
+fn side_by_side_diff_horizontal_scroll_does_not_snap_back_on_shorter_original(cx: &mut TestAppContext) {
+    let (dir, workbench, _receiver, cx) = workbench_in("diff-scroll-snap-back", cx);
+    let short_lines = (1..=60).map(|i| format!("short line {i}")).collect::<Vec<_>>().join("\n");
+    let mut long_lines = vec!["x".repeat(300)];
+    long_lines.extend((2..=60).map(|i| format!("short line {i}")));
+    std::fs::write(dir.join("a.txt"), &short_lines).unwrap();
+    std::fs::write(dir.join("b.txt"), long_lines.join("\n")).unwrap();
+    let (a, b) = (file_uri(&dir.join("a.txt")), file_uri(&dir.join("b.txt")));
+    workbench.update(cx, |workbench, _| {
+        workbench.settings.lock().unwrap().update_value_derived("diffEditor.useInlineViewWhenSpaceIsLimited", Some(&json!(false))).unwrap();
+    });
+    workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("_workbench.diff", vec![a, b], window, cx)));
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+
+    workbench.update(cx, |workbench, cx| {
+        let viewport = workbench.editors.viewport;
+        let modified = workbench.editors.active_mut().unwrap();
+        assert!(modified.set_scroll(0., 200., viewport), "modified line is wider than its viewport");
+        workbench.editor_scrolled(cx);
+    });
+    for _ in 0..3 {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+
+    let (orig_scroll, mod_scroll) = workbench.read_with(cx, |workbench, _| {
+        let diff = workbench.editors.active_diff().unwrap();
+        (diff.original_editor.as_ref().unwrap().scroll, diff.modified_editor.as_ref().unwrap().scroll)
+    });
+    assert_eq!(orig_scroll.left, 0., "short original side stays clamped at 0");
+    assert_eq!(mod_scroll.left, 200., "modified side must not snap back to 0");
+
+    // Scrolling the original side vertically syncs `top` to modified without resetting modified's `left`.
+    workbench.update(cx, |workbench, cx| {
+        let tab_id = workbench.editors.active_tab().unwrap().model_id;
+        let orig_id = workbench.editors.diffs[&tab_id].original_editor.as_ref().unwrap().model_id;
+        let orig_vp = workbench.code_editor_viewport(orig_id);
+        let original = workbench.editors.diffs.get_mut(&tab_id).unwrap().original_editor.as_mut().unwrap();
+        assert!(original.set_scroll(100., original.scroll.left, orig_vp));
+        workbench.editor_scrolled(cx);
+    });
+    for _ in 0..2 {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+
+    let (orig_scroll, mod_scroll) = workbench.read_with(cx, |workbench, _| {
+        let diff = workbench.editors.active_diff().unwrap();
+        (diff.original_editor.as_ref().unwrap().scroll, diff.modified_editor.as_ref().unwrap().scroll)
+    });
+    assert_eq!((orig_scroll.top, mod_scroll.top), (100., 100.), "vertical scroll stays synced");
+    assert_eq!((orig_scroll.left, mod_scroll.left), (0., 200.), "vertical scroll on original keeps modified's horizontal scroll");
+
+    // Scrolling the modified side back left updates normally without snapping to 0.
+    workbench.update(cx, |workbench, cx| {
+        let viewport = workbench.editors.viewport;
+        let modified = workbench.editors.active_mut().unwrap();
+        assert!(modified.set_scroll(modified.scroll.top, 50., viewport));
+        workbench.editor_scrolled(cx);
+    });
+    for _ in 0..2 {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+    let (orig_scroll, mod_scroll) = workbench.read_with(cx, |workbench, _| {
+        let diff = workbench.editors.active_diff().unwrap();
+        (diff.original_editor.as_ref().unwrap().scroll, diff.modified_editor.as_ref().unwrap().scroll)
+    });
+    assert_eq!((orig_scroll.left, mod_scroll.left), (0., 50.));
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
