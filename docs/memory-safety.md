@@ -81,7 +81,7 @@ Every file of `native/crates` that has `unsafe` code, with what it calls and the
 | `exthost/src/pipe.rs` | Named pipes with overlapped I/O | A buffer and its `OVERLAPPED` outlive the operation: the function returns only after the operation ends. |
 | `exthost/src/request/macos.rs` | NSURLSession, CFNetwork proxies and PAC, GSS | Copy-rule objects are released once. The PAC callback writes into a slot that outlives its run loop. |
 | `exthost/src/request/windows.rs` | WinHTTP proxy settings | Strings that WinHTTP allocates are freed once. |
-| `exthost/src/tests.rs` | libc `kill`: whether a test's process is alive, and ending its own `sleep` | Signal 0 only checks that a pid exists; the test signals only the processes it started. |
+| `exthost/src/grace_tests.rs` | libc `kill`: whether a test's process is alive, and ending its own `sleep` | Signal 0 only checks that a pid exists; the test signals only the processes it started. |
 
 ## The checks
 
