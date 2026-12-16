@@ -103,7 +103,9 @@ impl Workbench {
                 let state = workbench.window_state(window, cx);
                 cx.set_global(LastClosedWindow(Some(state)));
 
-                // On Windows and Linux, closing the last window quits the app. Save state now.
+                // On Windows and Linux the app quits once the last window closed, so the state is written here, as
+                // windowsStateHandler.ts `saveWindowsState` writes it on the main lifecycle's `onWillShutdown`
+                // (rscode#378, rscode#453). The next start reopens it with `window.restoreWindows`.
                 if !cfg!(target_os = "macos") {
                     save_windows_state(cx);
                 }
