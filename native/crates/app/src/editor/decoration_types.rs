@@ -7,8 +7,12 @@ use std::borrow::Cow;
 use serde_json::Value;
 
 use super::Position;
+use super::emoji_columns;
 use super::folding::tracked;
+use super::full_width_columns;
+use super::graphemes::{is_emoji_imprecise, next_char_length};
 use super::injected_text::{InjectedText, InjectionOwner};
+use super::minimap::is_full_width_character;
 
 /// A CSS value an extension gives: a string, or a `ThemeColor` id where a color goes.
 #[derive(Clone, Debug, PartialEq)]
@@ -693,6 +697,34 @@ impl ContentStyle {
         }
     }
 
+    /// The columns its text draws in, in typical half-width columns: one per char, but a grapheme cluster drawn
+    /// wide takes the width the UI thread measured for it, and the marks of a cluster take none of their own.
+    ///
+    /// Upstream makes a `before` or `after` an inline pseudo element with the text in its `content` (textModel.ts
+    /// `IContentDecorationRenderOptions`, src/vs/editor/browser/viewParts/lines/), which the browser lays out at the
+    /// width of the shaped text, so it never clips and the text after it moves by that width. The port draws the
+    /// content in a box of its own, and both the box and the room it takes come from here, on a path that runs per
+    /// line in view, where a shaping pass per decoration would cost a frame (docs/performance.md). It adds up the
+    /// columns of the drawn clusters instead, as a terminal grid does, from the two widths the UI thread shaped
+    /// once for the font (`EditorMetrics::measure`): counting a char per column clipped every emoji, which is one
+    /// char and about two columns wide, and every CJK char with it (rscode#526).
+    fn text_columns(&self) -> f32 {
+        let text = self.text();
+        // Nothing outside ASCII is drawn wide, and ASCII is the whole of almost every content text.
+        if text.is_ascii() {
+            return text.len() as f32;
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let (mut columns, mut at) = (0., 0);
+        while at < chars.len() {
+            let length = next_char_length(&chars, at);
+            let cluster = &chars[at..at + length];
+            columns += cluster_columns(cluster);
+            at += length;
+        }
+        columns
+    }
+
     /// The box of its text in an editor font of `font_size` with chars `char_width` wide.
     pub fn layout(&self, font_size: f32, char_width: f32) -> ContentBox {
         let own_font_size = match self.font_size.map(|size| size.px(font_size, char_width, font_size)) {
@@ -711,10 +743,43 @@ impl ContentStyle {
         let width = match sized(self.width) {
             Some(width) if self.border_box => width.max(frame),
             Some(width) => width + frame,
-            None => self.text().chars().count() as f32 * own_char_width + frame,
+            None => self.text_columns() * own_char_width + frame,
         };
         ContentBox { margin_left: margin[3], margin_right: margin[1], width, height: sized(self.height), font_size: own_font_size, char_width: own_char_width, padding }
     }
+}
+
+/// The columns a grapheme cluster of a content text is drawn in: an emoji takes the emoji font's advance, an
+/// upstream full-width char (`strings.isFullWidthCharacter`) the editor font's full-width one, every other cluster
+/// one column, its combining marks and joiners drawing inside it.
+fn cluster_columns(cluster: &[char]) -> f32 {
+    let base = cluster[0];
+    // An emoji variation selector anywhere in the cluster asks for emoji presentation (UTS #51), a keycap included.
+    if has_emoji_presentation(base) || cluster.contains(&EMOJI_VARIATION_SELECTOR) {
+        return emoji_columns();
+    }
+    if is_full_width_character(base as u32) {
+        return full_width_columns();
+    }
+    1.
+}
+
+/// U+FE0F, the variation selector that asks for a char's emoji form.
+const EMOJI_VARIATION_SELECTOR: char = '\u{FE0F}';
+
+/// Unicode's `Emoji_Presentation` (emoji-data.txt): the chars drawn as an emoji without a variation selector. Past
+/// the BMP the emoji blocks `strings.isEmojiImprecise` knows are drawn as emoji throughout; within it only these
+/// are, the rest of its range (U+2600 to U+27BF, arrows and dingbats such as U+2713) being text by default.
+fn has_emoji_presentation(c: char) -> bool {
+    if c as u32 > 0xFFFF {
+        return is_emoji_imprecise(c);
+    }
+    matches!(
+        c as u32,
+        0x231A..=0x231B | 0x23E9..=0x23EC | 0x23F0 | 0x23F3 | 0x25FD..=0x25FE | 0x2614..=0x2615 | 0x2648..=0x2653 | 0x267F | 0x2693 | 0x26A1 | 0x26AA..=0x26AB
+            | 0x26BD..=0x26BE | 0x26C4..=0x26C5 | 0x26CE | 0x26D4 | 0x26EA | 0x26F2..=0x26F3 | 0x26F5 | 0x26FA | 0x26FD | 0x2705 | 0x270A..=0x270B | 0x2728
+            | 0x274C | 0x274E | 0x2753..=0x2755 | 0x2757 | 0x2795..=0x2797 | 0x27B0 | 0x27BF | 0x2B1B..=0x2B1C | 0x2B50 | 0x2B55
+    )
 }
 
 /// `box-shadow: inset 2px 0 #f00`: the offsets and the color of the first inset shadow.
@@ -969,6 +1034,32 @@ mod tests {
         assert!(style.border_box);
         let content = style.layout(10., 6.);
         assert_eq!((content.margin_left, content.width), (30., 8. * 6. + 4. + 2.));
+    }
+
+    /// rscode#526: Dependi's `✅` and `❌ 4.19.0` were clipped on the right, the box counting an emoji as one
+    /// column; it is drawn in the columns the UI thread measured for an emoji, as a CJK char is in its own.
+    #[test]
+    fn an_emoji_content_text_takes_the_columns_it_is_drawn_in() {
+        // The measured widths, as `EditorMetrics::measure` sets them: an emoji of 2.5 half-width columns, a
+        // full-width char of 1.5, so a 6px grid draws them 15px and 9px wide.
+        crate::editor::set_emoji_columns(2.5);
+        crate::editor::set_full_width_columns(1.5);
+        let content = |text: &str| ContentStyle::resolve(DecorationType::new(&json!({ "after": { "contentText": text } }), 0).style(false).after.as_ref().unwrap().declarations.iter());
+        assert_eq!(content("\u{2705}").layout(10., 6.).width, 15.);
+        assert_eq!(content("\u{274C} 4.19.0").layout(10., 6.).width, 15. + 7. * 6.);
+        // A cluster is drawn once: the variation selector of `⚠️`, the joiners and marks of a family, the skin tone
+        // of a hand, and the `1` of a keycap, add nothing of their own.
+        assert_eq!(content("\u{26A0}\u{FE0F}").layout(10., 6.).width, 15.);
+        assert_eq!(content("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}").layout(10., 6.).width, 15.);
+        assert_eq!(content("\u{1F44D}\u{1F3FD}").layout(10., 6.).width, 15.);
+        assert_eq!(content("1\u{FE0F}\u{20E3}").layout(10., 6.).width, 15.);
+        // A full-width char takes the editor font's full-width advance, as the editor's own text does.
+        assert_eq!(content("\u{732B}a").layout(10., 6.).width, 9. + 6.);
+        // A text dingbat stays one column wide, and plain text keeps the width it had.
+        assert_eq!(content("\u{2713} ok").layout(10., 6.).width, 4. * 6.);
+        assert_eq!(content("ab \u{2190}").layout(10., 6.).width, 4. * 6.);
+        crate::editor::set_emoji_columns(2.);
+        crate::editor::set_full_width_columns(2.);
     }
 
     /// The pseudo element exists when `getCSSTextForModelDecorationContentClassName` writes a `content`, so for an
