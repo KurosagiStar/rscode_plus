@@ -1,9 +1,9 @@
 //! textFileEditorTracker.ts `ensureDirtyTextFilesAreOpened`: a text file or untitled model that turns dirty without
 //! an editor of its own (an edit in a diff or multi diff side, or by an extension) opens as an inactive pinned editor
-//! 800ms later, unless a short auto save delay saves it.
+//! 800ms later, unless a short auto save delay saves it. One created dirty does not turn dirty (`track_created_model`).
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{Context, Task};
@@ -47,6 +47,15 @@ impl Workbench {
                 workbench.editors_changed(cx);
             });
         }));
+    }
+
+    /// A model created dirty, an untitled one with initial text or an associated file path, starts dirty
+    /// (untitledTextEditorModel.ts sets `dirty` in its constructor, so `setDirty` on resolve fires no
+    /// `onDidChangeDirty`): the tracker takes it as dirty already, and only a later turn from clean opens an editor.
+    pub(super) fn track_created_model(&mut self, scheme: &str, path: &Path) {
+        if self.editors.model(scheme, path).is_some_and(|model| model.is_dirty()) {
+            self.text_file_editor_tracker.dirty.insert((scheme.to_owned(), path.to_owned()));
+        }
     }
 
     fn ensure_dirty_text_files_are_opened(&mut self) {
