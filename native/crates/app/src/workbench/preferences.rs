@@ -73,13 +73,15 @@ impl Workbench {
 /// Internal routing for preferencesService.ts openLayoutSettings, including
 /// the original layout resource on a configurationEditing.ts error action.
 pub(super) const OPEN_LAYOUT_SETTINGS: &str = "_workbench.action.openLayoutSettings";
+pub(super) const SWITCH_TO_SETTINGS_JSON: &str = "settings.switchToJSON";
 
-/// `sanitizeOpenSettingsArgs`: the query, the setting to reveal (`revealSetting.key`, `.edit`) and `openToSide`.
+/// `sanitizeOpenSettingsArgs`: the query, the setting to reveal (`revealSetting.key`, `.edit`) and editor placement.
 #[derive(Default)]
 struct OpenSettingsOptions {
     query: Option<String>,
     reveal_setting: Option<(String, bool)>,
     open_to_side: bool,
+    in_current_group: bool,
 }
 
 impl OpenSettingsOptions {
@@ -90,6 +92,7 @@ impl OpenSettingsOptions {
             query: args["query"].as_str().map(str::to_string),
             reveal_setting: reveal["key"].as_str().map(|key| (key.to_string(), reveal["edit"].as_bool().unwrap_or(false))),
             open_to_side: args["openToSide"].as_bool().unwrap_or(false),
+            in_current_group: args["openInCurrentGroup"] == json!(true),
         }
     }
 }
@@ -108,13 +111,20 @@ impl Workbench {
             };
             let path = PathBuf::from(config::service::layout::layout_settings_path(&id));
             let options = OpenSettingsOptions::sanitize(&args);
-            if workbench.uses_modal_group() {
+            let mut show = json!({ "pinned": true });
+            if options.in_current_group {
+                show["position"] = if workbench.editors.id == crate::editor::MODAL_GROUP {
+                    json!(super::modal_editor_group::MODAL_GROUP_POSITION)
+                } else {
+                    json!(workbench.groups_in_grid_order().iter().position(|&group| group == workbench.editors.id))
+                };
+            } else if workbench.uses_modal_group() {
                 workbench.enter_modal_group(window, cx);
             } else if options.open_to_side {
                 workbench.activate_column(&json!(super::webview_panels::SIDE_GROUP), Some((LAYOUT_SETTINGS_SCHEME, &path)));
             }
             let uri = crate::editor::uri_value(LAYOUT_SETTINGS_SCHEME, &path);
-            if let Err(error) = workbench.try_show_text_document(&uri, &json!({ "pinned": true }), window, cx) {
+            if let Err(error) = workbench.try_show_text_document(&uri, &show, window, cx) {
                 return Outcome::error(error["message"].as_str().map(str::to_owned).unwrap_or_else(|| crate::nls::localize_key(Some("vs/workbench/contrib/namedLayouts/browser/layoutSettingsFileSystemProvider#layoutSettingsNotFound"), "The layout does not exist.").into_owned()));
             }
             if let Some((key, edit)) = options.reveal_setting {
@@ -123,6 +133,18 @@ impl Workbench {
             Outcome::done()
         });
         self.commands.register("workbench.action.openSettingsJson", |workbench, args, window, cx| workbench.open_settings_json(Target::UserLocal, None, OpenSettingsOptions::sanitize(&args), window, cx));
+        self.commands.register(SWITCH_TO_SETTINGS_JSON, |workbench, _, window, cx| {
+            if !workbench.editors.pane_editor().is_some_and(|editor| editor.document().is(super::modal_editor_group::PREFERENCES_EDITOR_SCHEME, Path::new(super::modal_editor_group::SETTINGS_EDITOR_PATH))) {
+                return Outcome::done();
+            }
+            // settingsEditor2.ts `switchToSettingsFile`: keep the settings target and the editor group.
+            let target = workbench.settings_editor.target;
+            if target == Target::Layout {
+                return workbench.execute_command(OPEN_LAYOUT_SETTINGS, vec![json!({ "openInCurrentGroup": true })], window, cx);
+            }
+            let folder = workbench.settings_editor.folder.clone();
+            workbench.open_settings_json(target, folder.as_deref(), OpenSettingsOptions { in_current_group: true, ..Default::default() }, window, cx)
+        });
         // `openApplicationSettings`: the default profile's settings.json, the user settings in the default profile.
         self.commands.register("workbench.action.openApplicationSettingsJson", |workbench, args, window, cx| {
             workbench.open_settings_json(Target::Application, None, OpenSettingsOptions::sanitize(&args), window, cx)
@@ -296,10 +318,14 @@ impl Workbench {
             _ => files::user_data::SCHEME,
         };
         // `getEditorGroupFromOptions`: the modal group comes first, else SIDE_GROUP for `openToSide`.
-        if options.open_to_side && !self.uses_modal_group() {
-            self.activate_column(&json!(super::webview_panels::SIDE_GROUP), Some((scheme, &path)));
+        if options.in_current_group {
+            self.open_file_in_active_group(scheme, path, true, window, cx);
+        } else {
+            if options.open_to_side && !self.uses_modal_group() {
+                self.activate_column(&json!(super::webview_panels::SIDE_GROUP), Some((scheme, &path)));
+            }
+            self.open_preferences_file(scheme, path, window, cx);
         }
-        self.open_preferences_file(scheme, path, window, cx);
         // `doOpenSplitJSON`: the default settings of the target beside the file, read-only (`SplitSettingsEditorInput`).
         if self.setting("workbench.settings.useSplitJSON") == json!(true) || self.setting("workbench.settings.openDefaultSettings") == json!(true) {
             self.show_side_by_side(Path::new(default_settings_resource(target)), window, cx);
