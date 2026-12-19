@@ -170,7 +170,13 @@ impl Workbench {
     /// A right click at x `layout_x` of model line `line`: on injected text (inlay hints, ghost text), which is not
     /// part of the document, no menu shows and the selection stays (contextmenu.ts `_onContextMenu`).
     pub(super) fn show_text_context_menu(&mut self, line: usize, layout_x: f32, pointer: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let layout = self.editors.active().expect("text is clickable only with an editor open").line_layout(line);
+        let editor = self.editors.active().expect("text is clickable only with an editor open");
+        // The row this press came from keeps the line it was drawn with, so a press that arrives before the frame
+        // after an edit can name a line the model no longer has; laying that line out would abort the app.
+        if line >= editor.document().lines.len() {
+            return;
+        }
+        let layout = editor.line_layout(line);
         if layout.on_injection(layout_x) {
             return;
         }
