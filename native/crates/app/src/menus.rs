@@ -1210,9 +1210,32 @@ fn build_workbench_menus(stable: bool) -> Vec<MenuItem> {
     items.extend(crate::workbench::scm_actions::menu_items());
     // actions.ts MenuItemAction reads the localized title, including the toggled and alternate titles.
     // Resolve only the built-in registry, before sorting or adding already-localized extension contributions.
-    // The main menu's English titles identify native menus in electron-main/menubar.ts.
     for item in &mut items {
         if item.menu == MenuId::MenubarMainMenu {
+            // AppKit's menu builder identifies menus by their English title. The custom menubar uses the
+            // mnemonicTitle from menubar.contribution.ts (Run is contributed by debug.contribution.ts).
+            if !cfg!(target_os = "macos") && let Entry::Submenu { submenu, .. } = item.entry {
+                let key = match submenu {
+                    MenuId::MenubarFileMenu => "mFile",
+                    MenuId::MenubarEditMenu => "mEdit",
+                    MenuId::MenubarSelectionMenu => "mSelection",
+                    MenuId::MenubarViewMenu => "mView",
+                    MenuId::MenubarGoMenu => "mGoto",
+                    MenuId::MenubarDebugMenu => "mRun",
+                    MenuId::MenubarTerminalMenu => "mTerminal",
+                    MenuId::MenubarHelpMenu => "mHelp",
+                    _ => continue,
+                };
+                let module = if submenu == MenuId::MenubarDebugMenu {
+                    "vs/workbench/contrib/debug/browser/debug.contribution"
+                } else {
+                    "vs/workbench/browser/parts/titlebar/menubar.contribution"
+                };
+                let title = crate::nls::localize_key(Some(&format!("{module}#{key}")), &item.title);
+                if title != item.title.as_str() {
+                    item.title = title.into_owned();
+                }
+            }
             continue;
         }
         let scope = format!("{:?}", item.menu);
