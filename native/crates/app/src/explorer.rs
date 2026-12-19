@@ -899,7 +899,7 @@ impl FileTree {
 
     /// `files.exclude` and `explorer.excludeGitIgnore` of the folder's workspace root (`FilesFilter.updateConfiguration`).
     fn filter_key(&self, folder: &Path) -> FilterKey {
-        let root = self.workspace.folders.iter().map(|root| root.fs_path()).filter(|root| folder.starts_with(root)).max_by_key(|root| root.as_os_str().len()).expect("an Explorer folder is under a root");
+        let root = self.workspace.folders.iter().map(|root| root.fs_path()).filter(|root| folder.starts_with(root)).max_by_key(|root| root.as_os_str().len()).unwrap_or(folder);
         let setting = |key| self.nesting_setting(root, key);
         // shortcut: a provider folder's `.gitignore` files are not read; read them through the provider when one is needed.
         let exclude_git_ignore = setting("explorer.excludeGitIgnore") == json!(true) && self.provider_resource(folder).is_none();
