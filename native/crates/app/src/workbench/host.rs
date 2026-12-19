@@ -30,6 +30,18 @@ use crate::{CliProfile, WindowRequest};
 
 /// Counts `Workbench::relaunch` calls between closing the old window and opening its replacement, so GPUI's
 /// `QuitMode::Default` (`LastWindowClosed` on Linux and Windows) does not quit the app mid-relaunch.
+const BASE_REM_SIZE: f32 = 16.0;
+const ZOOM_STEP_FACTOR: f32 = 1.2;
+const MIN_ZOOM_LEVEL: f32 = -8.0;
+const MAX_ZOOM_LEVEL: f32 = 8.0;
+
+fn apply_window_zoom(window: &mut Window, delta: f32) {
+    let current = f32::from(window.rem_size());
+    let level = ((current / BASE_REM_SIZE).ln() / ZOOM_STEP_FACTOR.ln()).round();
+    let next = (level + delta).clamp(MIN_ZOOM_LEVEL, MAX_ZOOM_LEVEL);
+    window.set_rem_size(gpui::px(BASE_REM_SIZE * ZOOM_STEP_FACTOR.powf(next)));
+}
+
 #[derive(Default)]
 struct RelaunchesInFlight(usize);
 
@@ -69,6 +81,22 @@ impl Workbench {
         });
         self.commands.register("workbench.action.quickSwitchWindow", |workbench, _, window, cx| {
             workbench.show_switch_window(window, cx);
+            Outcome::done()
+        });
+        // windowActions.ts `ZoomInAction`, `ZoomOutAction`, `ZoomResetAction`.
+        self.commands.register("workbench.action.zoomIn", |_, _, window, cx| {
+            apply_window_zoom(window, 1.0);
+            cx.notify();
+            Outcome::done()
+        });
+        self.commands.register("workbench.action.zoomOut", |_, _, window, cx| {
+            apply_window_zoom(window, -1.0);
+            cx.notify();
+            Outcome::done()
+        });
+        self.commands.register("workbench.action.zoomReset", |_, _, window, cx| {
+            window.set_rem_size(gpui::px(BASE_REM_SIZE));
+            cx.notify();
             Outcome::done()
         });
     }

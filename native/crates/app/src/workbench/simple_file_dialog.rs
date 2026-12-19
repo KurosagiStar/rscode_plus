@@ -343,7 +343,9 @@ impl SimpleFileDialog {
             pick.validation_message = None;
             let file_pick_box_uri = self.file_pick_box_value(pick);
             let mut updated = UpdateResult::NotUpdated;
-            if !ends_with_slash(value) && equals_ignore_case(&self.current_folder, &dirname(&file_pick_box_uri)) {
+            if value.starts_with('~') || self.can_tilda_escape_hatch(value) {
+                updated = self.try_update_items(pick, value, &file_pick_box_uri, false);
+            } else if !ends_with_slash(value) && equals_ignore_case(&self.current_folder, &dirname(&file_pick_box_uri)) {
                 self.set_active_items(pick, value);
                 return;
             } else if !equals_ignore_case(&self.current_folder, &file_pick_box_uri) {
