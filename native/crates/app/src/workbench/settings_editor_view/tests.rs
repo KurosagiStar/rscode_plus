@@ -441,6 +441,27 @@ fn layout_settings_json_saves_and_reverts_the_original_resource(cx: &mut TestApp
         assert_eq!(layouts["debug"], "{}");
         assert!(!layouts.contains_key("review"));
     });
+
+    let group = workbench.update_in(cx, |workbench, window, cx| {
+        workbench.close_modal_editor(window, cx);
+        let group = workbench.add_group_beside(crate::editor_grid::Direction::Right);
+        workbench.focus_group(group, window, cx);
+        drop(workbench.execute_command("workbench.action.openSettings2", Vec::new(), window, cx));
+        workbench.move_modal_editor_to_main(window, cx);
+        assert_eq!(workbench.groups_in_grid_order().get(1), Some(&group));
+        assert_eq!(workbench.editors.id, group);
+        workbench.set_settings_target(Target::Layout, None, cx);
+        group
+    });
+    cx.run_until_parked();
+    let action = cx.debug_bounds("settings.switchToJSON").expect("Open Settings (JSON) in the second group");
+    cx.simulate_click(action.center(), gpui::Modifiers::default());
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        assert_eq!(workbench.editors.id, group);
+        assert!(workbench.editors.active().unwrap().document().is(SCHEME, Path::new("/review/settings.json")));
+        assert!(!workbench.modal_group_open());
+    });
 }
 
 #[gpui::test]

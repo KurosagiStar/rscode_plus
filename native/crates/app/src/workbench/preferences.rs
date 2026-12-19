@@ -75,7 +75,7 @@ impl Workbench {
 pub(super) const OPEN_LAYOUT_SETTINGS: &str = "_workbench.action.openLayoutSettings";
 pub(super) const SWITCH_TO_SETTINGS_JSON: &str = "settings.switchToJSON";
 
-/// `sanitizeOpenSettingsArgs`: the query, the setting to reveal (`revealSetting.key`, `.edit`) and editor placement.
+/// `sanitizeOpenSettingsArgs`: the query, the setting to reveal (`revealSetting.key`, `.edit`) and `openToSide`.
 #[derive(Default)]
 struct OpenSettingsOptions {
     query: Option<String>,
@@ -92,7 +92,7 @@ impl OpenSettingsOptions {
             query: args["query"].as_str().map(str::to_string),
             reveal_setting: reveal["key"].as_str().map(|key| (key.to_string(), reveal["edit"].as_bool().unwrap_or(false))),
             open_to_side: args["openToSide"].as_bool().unwrap_or(false),
-            in_current_group: args["openInCurrentGroup"] == json!(true),
+            ..Self::default()
         }
     }
 }
@@ -112,7 +112,7 @@ impl Workbench {
             let path = PathBuf::from(config::service::layout::layout_settings_path(&id));
             let options = OpenSettingsOptions::sanitize(&args);
             let mut show = json!({ "pinned": true });
-            if options.in_current_group {
+            if args.first().is_some_and(|options| options["openInCurrentGroup"] == true) {
                 show["position"] = if workbench.editors.id == crate::editor::MODAL_GROUP {
                     json!(super::modal_editor_group::MODAL_GROUP_POSITION)
                 } else {
