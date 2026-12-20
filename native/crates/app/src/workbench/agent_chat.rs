@@ -153,6 +153,15 @@ fn format_relative_time(epoch_secs: u64) -> String {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct FileChange {
+    pub path: String,
+    pub added: usize,
+    pub removed: usize,
+    #[serde(default)]
+    pub before: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct ChatMessage {
     pub is_user: bool,
     pub text: String,
@@ -164,6 +173,10 @@ pub(super) struct ChatMessage {
     pub created_at: u64,
     #[serde(default)]
     pub tok_per_sec: Option<u32>,
+    #[serde(default)]
+    pub changes: Vec<FileChange>,
+    #[serde(default)]
+    pub changes_open: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -307,6 +320,7 @@ pub(crate) struct AgentChatState {
     pub sending: bool,
     pub activity_status: Option<String>,
     pub activity_steps: Vec<String>,
+    pub plan_steps: Vec<(String, u8)>,
     pub settings_open: bool,
     pub show_tok_per_sec: bool,
     pub memory_enabled: bool,
@@ -318,6 +332,7 @@ pub(crate) struct AgentChatState {
     #[allow(dead_code)]
     pub executor_model_idx: usize,
     pub request_gen: u64,
+    pub cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub focus: Option<FocusHandle>,
     pub input: InputBox,
     pub input_view: InputView,
@@ -395,6 +410,7 @@ impl AgentChatState {
             sending: false,
             activity_status: None,
             activity_steps: Vec::new(),
+            plan_steps: Vec::new(),
             settings_open: false,
             show_tok_per_sec: true,
             memory_enabled: true,
@@ -404,6 +420,7 @@ impl AgentChatState {
             planner_model_idx: 0,
             executor_model_idx: 1,
             request_gen: 0,
+            cancel_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             focus: None,
             input: InputBox::default(),
             input_view: InputView::default(),
@@ -888,8 +905,47 @@ fn parse_tool_call(reply: &str) -> Option<(String, Value)> {
     if let Some(body) = extract_tag(reply, "read_file") {
         return Some(("read_file".into(), json!({ "path": body })));
     }
+    if let Some(body) = extract_tag(reply, "spawn_bg") {
+        return Some(("spawn_bg".into(), json!({ "command": body })));
+    }
+    if let Some(start) = reply.find("<spawn_bg cwd=\"") {
+        let after = &reply[start + 15..];
+        let cwd_end = after.find("\">")?;
+        let cwd = after[..cwd_end].trim().to_string();
+        let body_start = start + 15 + cwd_end + 2;
+        let body_end = reply[body_start..].find("</spawn_bg>")?;
+        let command = reply[body_start..body_start + body_end].trim().to_string();
+        return Some(("spawn_bg".into(), json!({ "cwd": cwd, "command": command })));
+    }
+    if reply.contains("<list_bg/>") || reply.contains("<list_bg />") || extract_tag(reply, "list_bg").is_some() {
+        return Some(("list_bg".into(), json!({})));
+    }
+    if let Some(body) = extract_tag(reply, "read_bg") {
+        return Some(("read_bg".into(), json!({ "id": body })));
+    }
+    if let Some(body) = extract_tag(reply, "kill_bg") {
+        return Some(("kill_bg".into(), json!({ "id": body })));
+    }
+    if let Some(start) = reply.find("<search_files path=\"") {
+        let after = &reply[start + 20..];
+        let path_end = after.find("\">")?;
+        let path = after[..path_end].trim().to_string();
+        let body_start = start + 20 + path_end + 2;
+        let body_end = reply[body_start..].find("</search_files>")?;
+        let query = reply[body_start..body_start + body_end].trim().to_string();
+        return Some(("search_files".into(), json!({ "path": path, "query": query })));
+    }
     if let Some(body) = extract_tag(reply, "run_command") {
         return Some(("run_command".into(), json!({ "command": body })));
+    }
+    if let Some(start) = reply.find("<run_command cwd=\"") {
+        let after = &reply[start + 18..];
+        let cwd_end = after.find("\">")?;
+        let cwd = after[..cwd_end].trim().to_string();
+        let body_start = start + 18 + cwd_end + 2;
+        let body_end = reply[body_start..].find("</run_command>")?;
+        let command = reply[body_start..body_start + body_end].trim().to_string();
+        return Some(("run_command".into(), json!({ "cwd": cwd, "command": command })));
     }
     if let Some(start) = reply.find("<write_file path=\"") {
         let after = &reply[start + 18..];
@@ -911,7 +967,63 @@ fn parse_tool_call(reply: &str) -> Option<(String, Value)> {
     Some((name, args))
 }
 
-fn execute_agent_tool(name: &str, args: &Value) -> (String, String) {
+fn count_line_diff(before: &str, after: &str) -> (usize, usize) {
+    let old_lines: Vec<&str> = before.lines().collect();
+    let new_lines: Vec<&str> = after.lines().collect();
+    let mut old_counts: HashMap<&str, usize> = HashMap::new();
+    for l in &old_lines { *old_counts.entry(*l).or_insert(0) += 1; }
+    let mut added = 0usize;
+    for l in &new_lines {
+        if let Some(c) = old_counts.get_mut(*l) && *c > 0 {
+            *c -= 1;
+        } else {
+            added += 1;
+        }
+    }
+    let removed: usize = old_counts.values().sum();
+    (added, removed)
+}
+
+struct BgTask {
+    pid: u32,
+    cmd: String,
+    child: std::process::Child,
+    log_path: PathBuf,
+}
+
+fn bg_tasks() -> &'static std::sync::Mutex<HashMap<u32, BgTask>> {
+    static TASKS: std::sync::OnceLock<std::sync::Mutex<HashMap<u32, BgTask>>> = std::sync::OnceLock::new();
+    TASKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+static NEXT_BG_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+fn search_files_recursive(dir: &std::path::Path, query_lc: &str, visited: &mut usize, hits: &mut Vec<String>) {
+    if *visited >= 400 || hits.len() >= 60 { return; }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.filter_map(|e| e.ok()) {
+        if *visited >= 400 || hits.len() >= 60 { return; }
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if p.is_dir() {
+            if matches!(name.as_str(), ".git" | "target" | "node_modules" | "dist" | "build") { continue; }
+            search_files_recursive(&p, query_lc, visited, hits);
+        } else if p.is_file() {
+            *visited += 1;
+            if let Ok(content) = std::fs::read_to_string(&p) {
+                for (ln, line) in content.lines().enumerate() {
+                    if line.to_ascii_lowercase().contains(query_lc) {
+                        let snippet: String = line.trim().chars().take(120).collect();
+                        hits.push(format!("{}:{}: {}", p.display(), ln + 1, snippet));
+                        if hits.len() >= 60 { return; }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn execute_agent_tool(name: &str, args: &Value, auto_approve: bool, file_changes: &mut Vec<FileChange>) -> (String, String) {
     match name {
         "list_dir" => {
             let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
@@ -948,19 +1060,51 @@ fn execute_agent_tool(name: &str, args: &Value) -> (String, String) {
             let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
             let path = expand_tilde(raw);
+            if !auto_approve {
+                return (
+                    "Blocked: Turbo (Auto-Approve) is off. Ask the user to enable Turbo or run it manually.".into(),
+                    format!("Blocked (Turbo off): write {path}"),
+                );
+            }
             let p = std::path::Path::new(&path);
+            let before = std::fs::read_to_string(p).ok();
             if let Some(parent) = p.parent() && !parent.as_os_str().is_empty() {
                 let _ = std::fs::create_dir_all(parent);
             }
             match std::fs::write(p, content) {
-                Ok(()) => ("OK".into(), format!("Wrote {path}")),
+                Ok(()) => {
+                    let (added, removed) = count_line_diff(before.as_deref().unwrap_or(""), content);
+                    file_changes.push(FileChange { path: path.clone(), added, removed, before });
+                    ("OK".into(), format!("Wrote {path} (+{added} -{removed})"))
+                }
                 Err(e) => (format!("Error writing {path}: {e}"), format!("Failed to write {path}")),
             }
         }
         "run_command" => {
             let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
             let short_cmd: String = cmd.chars().take(60).collect();
-            match hidden_cmd("powershell").args(["-NoProfile", "-Command", cmd]).output() {
+            let lower_cmd = cmd.to_ascii_lowercase();
+            let is_mutating = lower_cmd.contains("git push")
+                || lower_cmd.contains("git reset")
+                || lower_cmd.contains("rm ")
+                || lower_cmd.contains("del ")
+                || lower_cmd.contains("remove-item")
+                || lower_cmd.contains("rmdir");
+            if !auto_approve && is_mutating {
+                return (
+                    "Blocked: Turbo (Auto-Approve) is off. Ask the user to enable Turbo or run it manually.".into(),
+                    format!("Blocked (Turbo off): {short_cmd}"),
+                );
+            }
+            let mut proc_cmd = hidden_cmd("powershell");
+            proc_cmd.env("GIT_TERMINAL_PROMPT", "0");
+            if let Some(cwd_raw) = args.get("cwd").and_then(|v| v.as_str()) {
+                let cwd = expand_tilde(cwd_raw.trim());
+                if !cwd.is_empty() && std::path::Path::new(&cwd).is_dir() {
+                    proc_cmd.current_dir(&cwd);
+                }
+            }
+            match proc_cmd.args(["-NoProfile", "-Command", cmd]).output() {
                 Ok(out) => {
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -978,6 +1122,111 @@ fn execute_agent_tool(name: &str, args: &Value) -> (String, String) {
                 Err(e) => (format!("Error running command: {e}"), format!("Failed: {short_cmd}")),
             }
         }
+        "spawn_bg" => {
+            let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            let short_cmd: String = cmd.chars().take(50).collect();
+            let id = NEXT_BG_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let log_path = std::env::temp_dir().join(format!("rscode_bg_{id}.log"));
+            let Ok(log_file) = std::fs::File::create(&log_path) else {
+                return ("Failed to create log file".into(), format!("Failed bg: {short_cmd}"));
+            };
+            let log_err = log_file.try_clone().unwrap_or_else(|_| std::fs::File::create(&log_path).expect("log"));
+            let mut proc_cmd = hidden_cmd("powershell");
+            proc_cmd.env("GIT_TERMINAL_PROMPT", "0");
+            if let Some(cwd_raw) = args.get("cwd").and_then(|v| v.as_str()) {
+                let cwd = expand_tilde(cwd_raw.trim());
+                if !cwd.is_empty() && std::path::Path::new(&cwd).is_dir() {
+                    proc_cmd.current_dir(&cwd);
+                }
+            }
+            match proc_cmd
+                .args(["-NoProfile", "-Command", cmd])
+                .stdout(std::process::Stdio::from(log_file))
+                .stderr(std::process::Stdio::from(log_err))
+                .spawn()
+            {
+                Ok(child) => {
+                    let pid = child.id();
+                    if let Ok(mut map) = bg_tasks().lock() {
+                        map.insert(id, BgTask { pid, cmd: cmd.to_string(), child, log_path: log_path.clone() });
+                    }
+                    (format!("Started bg task #{id} (PID {pid}), log: {}", log_path.display()), format!("Started bg #{id}: {short_cmd}"))
+                }
+                Err(e) => (format!("Error spawning bg task: {e}"), format!("Failed bg: {short_cmd}")),
+            }
+        }
+        "list_bg" => {
+            let mut lines = Vec::new();
+            if let Ok(mut map) = bg_tasks().lock() {
+                let mut ids: Vec<u32> = map.keys().copied().collect();
+                ids.sort();
+                for id in ids {
+                    if let Some(t) = map.get_mut(&id) {
+                        let status = match t.child.try_wait() {
+                            Ok(Some(es)) => format!("exited {}", es.code().unwrap_or(-1)),
+                            Ok(None) => "running".into(),
+                            Err(_) => "unknown".into(),
+                        };
+                        let sc: String = t.cmd.chars().take(60).collect();
+                        lines.push(format!("#{id} PID={} [{status}] {sc}", t.pid));
+                    }
+                }
+            }
+            let body = if lines.is_empty() { "(no background tasks)".into() } else { lines.join("\n") };
+            (body, "Listed background tasks".into())
+        }
+        "read_bg" => {
+            let raw = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().trim_start_matches('#');
+            let Ok(id) = raw.parse::<u32>() else {
+                return (format!("Invalid task id: {raw}"), format!("Invalid bg id: {raw}"));
+            };
+            let (status, log_path) = if let Ok(mut map) = bg_tasks().lock() {
+                if let Some(t) = map.get_mut(&id) {
+                    let st = match t.child.try_wait() {
+                        Ok(Some(es)) => format!("exited {}", es.code().unwrap_or(-1)),
+                        Ok(None) => "running".into(),
+                        Err(_) => "unknown".into(),
+                    };
+                    (st, Some(t.log_path.clone()))
+                } else {
+                    ("not found".into(), None)
+                }
+            } else {
+                ("error".into(), None)
+            };
+            let tail = log_path
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|s| {
+                    let chars: Vec<char> = s.chars().collect();
+                    let start = chars.len().saturating_sub(8_000);
+                    chars[start..].iter().collect::<String>()
+                })
+                .unwrap_or_default();
+            let body = if tail.trim().is_empty() { format!("Status: {status}\n(no output yet)") } else { format!("Status: {status}\n\n{tail}") };
+            (body, format!("Read bg #{id}"))
+        }
+        "kill_bg" => {
+            let raw = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().trim_start_matches('#');
+            let Ok(id) = raw.parse::<u32>() else {
+                return (format!("Invalid task id: {raw}"), format!("Invalid bg id: {raw}"));
+            };
+            if let Ok(mut map) = bg_tasks().lock() && let Some(mut t) = map.remove(&id) {
+                let _ = t.child.kill();
+                (format!("Killed bg task #{id} (PID {})", t.pid), format!("Killed bg #{id}"))
+            } else {
+                (format!("Background task #{id} not found"), format!("Bg #{id} not found"))
+            }
+        }
+        "search_files" => {
+            let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let path = expand_tilde(raw);
+            let mut visited = 0usize;
+            let mut hits = Vec::new();
+            search_files_recursive(std::path::Path::new(&path), &query.to_ascii_lowercase(), &mut visited, &mut hits);
+            let body = if hits.is_empty() { "(no matches)".into() } else { hits.join("\n") };
+            (body, format!("Searched '{query}' in {path}"))
+        }
         _ => (format!("Unknown tool: {name}"), format!("Unknown tool: {name}")),
     }
 }
@@ -992,13 +1241,42 @@ fn is_text_code_ext(lower: &str) -> bool {
     TEXT_EXTS.iter().any(|ext| lower.ends_with(ext))
 }
 
+fn extract_steps(reply: &str) -> (Vec<(String, u8)>, String) {
+    let Some(start) = reply.find("<steps>") else {
+        return (Vec::new(), reply.to_string());
+    };
+    let body_start = start + 7;
+    let Some(rel_end) = reply[body_start..].find("</steps>") else {
+        return (Vec::new(), reply.to_string());
+    };
+    let body = &reply[body_start..body_start + rel_end];
+    let mut parsed = Vec::new();
+    for line in body.lines() {
+        let t = line.trim().trim_start_matches('-').trim();
+        if let Some(rest) = t.strip_prefix("[x]").or_else(|| t.strip_prefix("[X]")) {
+            let label = rest.trim();
+            if !label.is_empty() { parsed.push((label.to_string(), 2)); }
+        } else if let Some(rest) = t.strip_prefix("[/]").or_else(|| t.strip_prefix("[~]")) {
+            let label = rest.trim();
+            if !label.is_empty() { parsed.push((label.to_string(), 1)); }
+        } else if let Some(rest) = t.strip_prefix("[ ]") {
+            let label = rest.trim();
+            if !label.is_empty() { parsed.push((label.to_string(), 0)); }
+        }
+    }
+    let cleaned = format!("{}{}", reply[..start].trim_end(), reply[body_start + rel_end + 8..].trim_start());
+    (parsed, cleaned.trim().to_string())
+}
+
 fn run_agent_loop(
     provider: &str,
     model_id: &str,
     history_ctx: &str,
     base_prompt: &str,
     configs: &HashMap<String, ProviderConfig>,
-) -> (Result<String, String>, Vec<String>) {
+    auto_approve: bool,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> (Result<String, String>, Vec<String>, Vec<(String, u8)>, Vec<FileChange>) {
     let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
     let cwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
     let mut transcript = format!(
@@ -1009,31 +1287,48 @@ fn run_agent_loop(
          - List a folder: <list_dir>C:\\Users\\...</list_dir>\n\
          - Read a file: <read_file>C:\\path\\to\\file</read_file>\n\
          - Write a file: <write_file path=\"C:\\path\\to\\file\">file contents</write_file>\n\
-         - Run PowerShell: <run_command>command here</run_command>\n\
-         Prefer <list_dir> and <read_file> over <run_command>. Do NOT use JSON or DSML tool syntax. Emit ONLY the tag when calling a tool. Never say you cannot access local files.\n\
+         - Run PowerShell: <run_command>command</run_command> or <run_command cwd=\"C:\\dir\">command</run_command>\n\
+         - Search files: <search_files path=\"C:\\dir\">text</search_files>\n\
+         - Background tasks: <spawn_bg>cmd</spawn_bg>, <list_bg/>, <read_bg>id</read_bg>, <kill_bg>id</kill_bg>\n\
+         You also have `git` and GitHub CLI (`gh`) authenticated locally via <run_command> (read/comment/edit issues & PRs, clone, pull, commit, push, gh api).\n\
+         For multi-step tasks, you may optionally include a checklist:\n\
+         <steps>\n[x] Done step\n[/] Current step\n[ ] Pending step\n</steps>\n\
+         Prefer <list_dir> and <read_file> over <run_command>. Do NOT use JSON or DSML tool syntax. Emit ONLY the tool tag when calling a tool. Never say you cannot access local files.\n\
          Once you have the tool output, answer the user directly and concisely.\n\n\
          {history_ctx}User request:\n{base_prompt}"
     );
     let mut tool_steps = Vec::new();
+    let mut plan_steps = Vec::new();
+    let mut file_changes = Vec::new();
     let mut last_reply = String::new();
-    for _ in 0..6 {
+    for _ in 0..15 {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return (Err("Cancelled".into()), tool_steps, plan_steps, file_changes);
+        }
         match call_provider_generate(provider, model_id, &transcript, configs) {
             Ok(reply) => {
-                if let Some((tool_name, args)) = parse_tool_call(&reply) {
-                    let (tool_out, step_label) = execute_agent_tool(&tool_name, &args);
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return (Err("Cancelled".into()), tool_steps, plan_steps, file_changes);
+                }
+                let (steps, cleaned) = extract_steps(&reply);
+                if !steps.is_empty() {
+                    plan_steps = steps;
+                }
+                if let Some((tool_name, args)) = parse_tool_call(&cleaned) {
+                    let (tool_out, step_label) = execute_agent_tool(&tool_name, &args, auto_approve, &mut file_changes);
                     tool_steps.push(step_label);
                     transcript.push_str(&format!(
                         "\n\nAssistant called tool {tool_name}:\n{tool_out}\n\nContinue and answer the user (or call another tool if needed)."
                     ));
-                    last_reply = reply;
+                    last_reply = cleaned;
                 } else {
-                    return (Ok(reply), tool_steps);
+                    return (Ok(cleaned), tool_steps, plan_steps, file_changes);
                 }
             }
-            Err(e) => return (Err(e), tool_steps),
+            Err(e) => return (Err(e), tool_steps, plan_steps, file_changes),
         }
     }
-    (Ok(last_reply), tool_steps)
+    (Ok(last_reply), tool_steps, plan_steps, file_changes)
 }
 
 impl Workbench {
@@ -1118,6 +1413,8 @@ impl Workbench {
                     timestamp: Some("now".into()),
                     created_at: now_unix_secs(),
                     tok_per_sec: None,
+                    changes: Vec::new(),
+                    changes_open: false,
                 });
             }
             save_conversations(&self.agent_chat.conversations);
@@ -1148,6 +1445,8 @@ impl Workbench {
                     timestamp: Some("now".into()),
                     created_at: now_unix_secs(),
                     tok_per_sec: None,
+                    changes: Vec::new(),
+                    changes_open: false,
                 });
             }
             cx.notify();
@@ -1164,6 +1463,8 @@ impl Workbench {
                     timestamp: Some("now".into()),
                     created_at: now_unix_secs(),
                     tok_per_sec: None,
+                    changes: Vec::new(),
+                    changes_open: false,
                 });
             }
             cx.notify();
@@ -1180,7 +1481,7 @@ impl Workbench {
             self.agent_chat.activity_status = Some(format!("Running command: {short_cmd}"));
             self.agent_chat.activity_steps = vec![format!("PowerShell: {short_cmd}")];
             if let Some(conv) = self.agent_chat.conversations.get_mut(conv_idx) {
-                conv.messages.push(ChatMessage { is_user: true, text: prompt.clone(), worked_label: None, thought: None, thought_open: false, timestamp: None, created_at: now_unix_secs(), tok_per_sec: None });
+                conv.messages.push(ChatMessage { is_user: true, text: prompt.clone(), worked_label: None, thought: None, thought_open: false, timestamp: None, created_at: now_unix_secs(), tok_per_sec: None, changes: Vec::new(), changes_open: false });
             }
             cx.notify();
             cx.spawn(async move |this, cx| {
@@ -1210,6 +1511,8 @@ impl Workbench {
                             timestamp: Some("now".into()),
                     created_at: now_unix_secs(),
                     tok_per_sec: None,
+                    changes: Vec::new(),
+                    changes_open: false,
                         });
                     }
                     save_conversations(&wb.agent_chat.conversations);
@@ -1288,7 +1591,7 @@ impl Workbench {
             }
             conv.updated = "now".into();
             conv.updated_at = now_unix_secs();
-            conv.messages.push(ChatMessage { is_user: true, text: prompt.clone(), worked_label: None, thought: None, thought_open: false, timestamp: None, created_at: now_unix_secs(), tok_per_sec: None });
+            conv.messages.push(ChatMessage { is_user: true, text: prompt.clone(), worked_label: None, thought: None, thought_open: false, timestamp: None, created_at: now_unix_secs(), tok_per_sec: None, changes: Vec::new(), changes_open: false });
         }
         save_conversations(&self.agent_chat.conversations);
         cx.notify();
@@ -1296,21 +1599,48 @@ impl Workbench {
         let cfgs = self.agent_chat.provider_configs.clone();
         let started = std::time::Instant::now();
         self.agent_chat.scroll_handle.scroll_to_bottom();
+        let auto_approve = self.agent_chat.mode_index == 0;
+        let is_orch = model.id == "orchestrator";
+        let cancel_flag = self.agent_chat.cancel_flag.clone();
+        cancel_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+        let planner_model = if is_orch {
+            self.agent_chat.models.get(self.agent_chat.planner_model_idx).filter(|m| m.enabled && m.id != "orchestrator").cloned()
+                .or_else(|| self.agent_chat.models.iter().find(|m| m.enabled && m.id != "orchestrator").cloned())
+        } else { None };
+        let executor_model = if is_orch {
+            self.agent_chat.models.get(self.agent_chat.executor_model_idx).filter(|m| m.enabled && m.id != "orchestrator").cloned()
+                .or_else(|| self.agent_chat.models.iter().find(|m| m.enabled && m.id != "orchestrator").cloned())
+        } else { None };
         cx.spawn(async move |this, cx| {
-            let (result, tool_steps) = cx
+            let (result, tool_steps, new_steps, file_changes) = cx
                 .background_executor()
                 .spawn(async move {
                     let mut full_prompt = expand_context_tokens(&prompt);
                     for p in &attached {
                         full_prompt.push_str(&format!("\n@file:{}", p.display()));
                     }
-                    let expanded = expand_context_tokens(&full_prompt);
-                    run_agent_loop(provider_name, &model_id, &history_ctx, &expanded, &cfgs)
+                    let mut expanded = expand_context_tokens(&full_prompt);
+                    let (exec_provider, exec_id) = if is_orch
+                        && let Some(pm) = planner_model
+                        && let Some(em) = executor_model
+                    {
+                        let plan_req = format!("Create a brief step-by-step plan inside <steps>...</steps> for:\n{expanded}");
+                        if let Ok(plan_text) = call_provider_generate(pm.provider, &pm.id, &plan_req, &cfgs) {
+                            expanded = format!("Execution plan:\n{plan_text}\n\nExecute:\n{expanded}");
+                        }
+                        (em.provider, em.id)
+                    } else {
+                        (provider_name, model_id)
+                    };
+                    run_agent_loop(exec_provider, &exec_id, &history_ctx, &expanded, &cfgs, auto_approve, &cancel_flag)
                 })
                 .await;
             let _ = this.update(cx, |wb, cx| {
                 if wb.agent_chat.request_gen != req_gen {
                     return;
+                }
+                if !new_steps.is_empty() {
+                    wb.agent_chat.plan_steps = new_steps;
                 }
                 wb.agent_chat.sending = false;
                 wb.agent_chat.activity_status = None;
@@ -1346,6 +1676,8 @@ impl Workbench {
                         timestamp: Some("just now".into()),
                         created_at: now_unix_secs(),
                         tok_per_sec: tps,
+                        changes: file_changes,
+                        changes_open: false,
                     });
                 }
                 save_conversations(&wb.agent_chat.conversations);
@@ -1417,6 +1749,8 @@ impl Workbench {
                                 timestamp: Some("just now".into()),
                                 created_at: now_unix_secs(),
                                 tok_per_sec: None,
+                                changes: Vec::new(),
+                                changes_open: false,
                             });
                         }
                         save_conversations(&wb.agent_chat.conversations);
@@ -1820,6 +2154,133 @@ impl Workbench {
                         }
                     }
                     let copy_msg_text = msg.text.clone();
+                    if !msg.changes.is_empty() {
+                        let total_added: usize = msg.changes.iter().map(|c| c.added).sum();
+                        let total_removed: usize = msg.changes.iter().map(|c| c.removed).sum();
+                        let n_files = msg.changes.len();
+                        let header_label = if n_files == 1 { "1 file changed".to_string() } else { format!("{n_files} files changed") };
+                        let ch_open = msg.changes_open;
+                        let ch_chev = if ch_open { "chevron-down" } else { "chevron-right" };
+                        let review_paths: Vec<String> = msg.changes.iter().map(|c| c.path.clone()).collect();
+                        let mut diff_card = div()
+                            .w_full()
+                            .rounded(px(10.))
+                            .bg(bg_surface)
+                            .border_1()
+                            .border_color(border)
+                            .px_3()
+                            .py_2()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .id(("gemini-changes-toggle", idx))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |wb, _, _, cx| {
+                                                if let Some(m) = wb.agent_chat.conversations.get_mut(active_conv_idx).and_then(|c| c.messages.get_mut(idx)) {
+                                                    m.changes_open = !m.changes_open;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(div().text_size(px(12.)).text_color(fg_muted).child(header_label))
+                                            .child(div().text_size(px(12.)).text_color(rgba(0x3FB950FF)).child(format!("+{total_added}")))
+                                            .child(div().text_size(px(12.)).text_color(rgba(0xF85149FF)).child(format!("-{total_removed}")))
+                                            .child(self.icon(ch_chev, 12., 12., fg_muted)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("gemini-changes-review", idx))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(px(6.))
+                                            .border_1()
+                                            .border_color(border)
+                                            .text_size(px(11.5))
+                                            .text_color(fg_primary)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(bg_hover))
+                                            .on_click(cx.listener(move |wb, _, window, cx| {
+                                                for p in &review_paths {
+                                                    let norm = p.replace('\\', "/").replace(' ', "%20");
+                                                    let uri = if norm.starts_with('/') { format!("file://{norm}") } else { format!("file:///{norm}") };
+                                                    wb.open_agent_chat_link(&uri, window, cx);
+                                                }
+                                            }))
+                                            .child(self.icon("file-diff", 12., 12., fg_muted))
+                                            .child("Review"),
+                                    ),
+                            );
+                        if ch_open {
+                            for (c_idx, ch) in msg.changes.iter().enumerate() {
+                                let name = ch.path.rsplit(['/', '\\']).next().unwrap_or(&ch.path).to_string();
+                                let open_path = ch.path.clone();
+                                let rev_path = ch.path.clone();
+                                let rev_before = ch.before.clone();
+                                diff_card = diff_card.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .pt_1()
+                                        .border_t_1()
+                                        .border_color(border)
+                                        .child(
+                                            div()
+                                                .id(("gemini-change-file", idx * 100 + c_idx))
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |wb, _, window, cx| {
+                                                    let norm = open_path.replace('\\', "/").replace(' ', "%20");
+                                                    let uri = if norm.starts_with('/') { format!("file://{norm}") } else { format!("file:///{norm}") };
+                                                    wb.open_agent_chat_link(&uri, window, cx);
+                                                }))
+                                                .child(div().text_size(px(11.5)).text_color(rgba(0x4DAAFCFF)).child(name))
+                                                .child(div().text_size(px(11.)).text_color(rgba(0x3FB950FF)).child(format!("+{}", ch.added)))
+                                                .child(div().text_size(px(11.)).text_color(rgba(0xF85149FF)).child(format!("-{}", ch.removed))),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("gemini-change-revert", idx * 100 + c_idx))
+                                                .px_1p5()
+                                                .py_0p5()
+                                                .rounded(px(4.))
+                                                .text_size(px(10.5))
+                                                .text_color(fg_muted)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(bg_hover).text_color(rgba(0xF85149FF)))
+                                                .on_click(cx.listener(move |wb, _, _, cx| {
+                                                    if let Some(orig) = &rev_before {
+                                                        let _ = std::fs::write(&rev_path, orig);
+                                                    } else {
+                                                        let _ = std::fs::remove_file(&rev_path);
+                                                    }
+                                                    if let Some(m) = wb.agent_chat.conversations.get_mut(active_conv_idx).and_then(|c| c.messages.get_mut(idx)) {
+                                                        m.changes.retain(|x| x.path != rev_path);
+                                                    }
+                                                    save_conversations(&wb.agent_chat.conversations);
+                                                    cx.notify();
+                                                }))
+                                                .child("Revert"),
+                                        ),
+                                );
+                            }
+                        }
+                        card = card.child(diff_card);
+                    }
                     card = card.child(
                         div()
                             .flex()
@@ -1894,6 +2355,7 @@ impl Workbench {
                                     .hover(move |s| s.bg(bg_hover).text_color(fg_primary))
                                     .on_click(cx.listener(|wb, _, _, cx| {
                                         wb.agent_chat.request_gen = wb.agent_chat.request_gen.wrapping_add(1);
+                                        wb.agent_chat.cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                                         wb.agent_chat.sending = false;
                                         wb.agent_chat.activity_status = None;
                                         wb.agent_chat.activity_steps.clear();
@@ -1912,6 +2374,59 @@ impl Workbench {
                     );
                 }
                 body = body.child(act_card);
+            }
+            if !self.agent_chat.plan_steps.is_empty() {
+                let mut steps_card = div()
+                    .w_full()
+                    .mt_2()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(8.))
+                    .bg(bg_surface)
+                    .border_1()
+                    .border_color(border)
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(fg_primary).child("Steps"))
+                            .child(
+                                div()
+                                    .id("gemini-steps-dismiss")
+                                    .px_1()
+                                    .rounded(px(4.))
+                                    .text_size(px(11.))
+                                    .text_color(fg_muted)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(bg_hover).text_color(fg_primary))
+                                    .on_click(cx.listener(|wb, _, _, cx| {
+                                        wb.agent_chat.plan_steps.clear();
+                                        cx.notify();
+                                    }))
+                                    .child("x"),
+                            ),
+                    );
+                for (label, status) in &self.agent_chat.plan_steps {
+                    let (mark, col) = match *status {
+                        2 => ("[x]", rgba(0x3FB950FF)),
+                        1 => ("[~]", rgba(0x4DAAFCFF)),
+                        _ => ("[ ]", fg_muted),
+                    };
+                    steps_card = steps_card.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(11.5))
+                            .child(div().text_color(col).flex_shrink_0().child(mark))
+                            .child(div().text_color(if *status == 2 { fg_muted } else { fg_primary }).child(label.clone())),
+                    );
+                }
+                body = body.child(steps_card);
             }
         }
 
