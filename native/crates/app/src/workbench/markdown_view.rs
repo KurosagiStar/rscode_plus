@@ -299,14 +299,42 @@ impl Workbench {
         // workbench's cell, which outlives the frame the press redraws.
         let pressed = (!targets.is_empty()).then(|| self.markdown_link_button.clone());
         let button = self.markdown_link_button.clone();
-        let text = InteractiveText::new(id.to_owned(), text).on_click(ranges, move |index, window, cx| {
-            let target = targets[index].clone();
-            let middle = button.get() == MouseButton::Middle;
-            let _ = workbench.update(cx, |workbench, cx| match handler {
-                Some(open) => open(workbench, &target, window, cx),
-                None => workbench.open_markdown_link_with(&target, middle, window, cx),
+        let tip_ranges = ranges.clone();
+        let tip_targets = targets.clone();
+        let text = InteractiveText::new(id.to_owned(), text)
+            .on_click(ranges, move |index, window, cx| {
+                let target = targets[index].clone();
+                let middle = button.get() == MouseButton::Middle;
+                let _ = workbench.update(cx, |workbench, cx| match handler {
+                    Some(open) => open(workbench, &target, window, cx),
+                    None => workbench.open_markdown_link_with(&target, middle, window, cx),
+                });
+            })
+            .tooltip(move |idx, _window, cx| {
+                let found = tip_ranges.iter().position(|r| r.contains(&idx))?;
+                let raw = &tip_targets[found];
+                let label = if let Some(rest) = raw.strip_prefix("file:///").or_else(|| raw.strip_prefix("file://")) {
+                    rest.replace("%20", " ").replace('/', "\\")
+                } else {
+                    raw.clone()
+                };
+                struct LinkPathTooltip(String);
+                impl gpui::Render for LinkPathTooltip {
+                    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(4.))
+                            .bg(gpui::rgba(0x1e1e1ef5))
+                            .border_1()
+                            .border_color(gpui::rgba(0x454545ff))
+                            .text_size(px(11.))
+                            .text_color(gpui::rgba(0xccccccff))
+                            .child(self.0.clone())
+                    }
+                }
+                Some(gpui::AppContext::new(cx, |_| LinkPathTooltip(label)).into())
             });
-        });
         let text = match pressed {
             Some(pressed) => div().on_any_mouse_down(move |event, _, _| pressed.set(event.button)).child(text).into_any_element(),
             None => text.into_any_element(),

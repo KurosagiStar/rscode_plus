@@ -40,6 +40,7 @@ pub enum InputId {
     ProblemsFilter,
     ScmInput,
     ExtensionsSearch,
+    AiChat,
     SettingsSearch,
     SettingsValue,
     SettingsListKey,
@@ -62,7 +63,7 @@ pub enum InputId {
     Dialog(usize),
 }
 
-const INPUTS: [InputId; 32] = [
+const INPUTS: [InputId; 33] = [
     InputId::QuickInput,
     InputId::Explorer,
     InputId::ExplorerFind,
@@ -77,6 +78,7 @@ const INPUTS: [InputId; 32] = [
     InputId::ProblemsFilter,
     InputId::ScmInput,
     InputId::ExtensionsSearch,
+    InputId::AiChat,
     InputId::SettingsSearch,
     InputId::SettingsValue,
     InputId::SettingsListKey,
@@ -358,6 +360,7 @@ impl Workbench {
             InputId::ProblemsFilter => &self.problems.filter_view,
             InputId::ScmInput => &self.scm.input_view,
             InputId::ExtensionsSearch => &self.extensions_viewlet.search_view,
+            InputId::AiChat => &self.agent_chat.input_view,
             InputId::SettingsSearch => &self.settings_editor.search_view,
             InputId::SettingsValue => &self.settings_editor.value_view,
             InputId::ProfileName => &self.user_data_profiles.editor.name_view,
@@ -398,6 +401,7 @@ impl Workbench {
             InputId::ProblemsFilter => &mut self.problems.filter_view,
             InputId::ScmInput => &mut self.scm.input_view,
             InputId::ExtensionsSearch => &mut self.extensions_viewlet.search_view,
+            InputId::AiChat => &mut self.agent_chat.input_view,
             InputId::SettingsSearch => &mut self.settings_editor.search_view,
             InputId::SettingsValue => &mut self.settings_editor.value_view,
             InputId::ProfileName => &mut self.user_data_profiles.editor.name_view,
@@ -444,6 +448,7 @@ impl Workbench {
             InputId::ProblemsFilter => &self.problems.filter_focus,
             InputId::ScmInput => &self.scm.input_focus,
             InputId::ExtensionsSearch => &self.extensions_viewlet.search_focus,
+            InputId::AiChat => &self.agent_chat.input_focus,
             InputId::SettingsSearch => &self.settings_editor.search_focus,
             InputId::SettingsValue => &self.settings_editor.value_focus,
             InputId::ProfileName => self.user_data_profiles.editor.name_focus.as_ref().unwrap_or(&self.settings_editor.value_focus),
@@ -484,6 +489,7 @@ impl Workbench {
             InputId::ProblemsFilter => Some(&self.problems.filter),
             InputId::ScmInput => Some(&self.scm.input),
             InputId::ExtensionsSearch => Some(&self.extensions_viewlet.search),
+            InputId::AiChat => Some(&self.agent_chat.input),
             InputId::SettingsSearch => Some(&self.settings_editor.search),
             InputId::SettingsValue => self.settings_editor.value.as_ref().map(|(_, input)| input),
             InputId::ProfileName => Some(&self.user_data_profiles.editor.name),
@@ -589,6 +595,12 @@ impl Workbench {
             }
             InputId::ExtensionsSearch => {
                 self.edit_extensions_search(edit, window, cx);
+                Outcome::done()
+            }
+            InputId::AiChat => {
+                edit(&mut self.agent_chat.input);
+                self.agent_chat.draft = self.agent_chat.input.value.clone();
+                cx.notify();
                 Outcome::done()
             }
             InputId::SettingsSearch => {
@@ -1046,6 +1058,7 @@ impl Workbench {
                 InputId::ProblemsFilter => "problems-filter-text".into(),
                 InputId::ScmInput => "scm-input-text".into(),
                 InputId::ExtensionsSearch => "extensions-search-text".into(),
+                InputId::AiChat => "ai-chat-input-text".into(),
                 InputId::SettingsSearch => "settings-search-text".into(),
                 InputId::SettingsValue => "settings-value-text".into(),
                 InputId::ProfileName => "profile-name-text".into(),

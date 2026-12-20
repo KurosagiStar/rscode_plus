@@ -180,14 +180,14 @@ impl Workbench {
             Outcome::done()
         });
         self.commands.register("workbench.action.toggleAuxiliaryBar", |workbench, _, _, cx| {
-            let next = !workbench.gemini_chat.visible;
-            workbench.gemini_chat.visible = next;
+            let next = !workbench.agent_chat.visible;
+            workbench.agent_chat.visible = next;
             workbench.set_part_hidden(Part::AuxiliaryBar, !next, cx);
             cx.notify();
             Outcome::done()
         });
         self.commands.register("workbench.action.closeAuxiliaryBar", |workbench, _, _, cx| {
-            workbench.gemini_chat.visible = false;
+            workbench.agent_chat.visible = false;
             workbench.set_part_hidden(Part::AuxiliaryBar, true, cx);
             cx.notify();
             Outcome::done()
@@ -462,7 +462,7 @@ impl Workbench {
     /// other tooltip and the toolbar's `highlightToggledItems` background), then Hide Secondary Side Bar while
     /// `workbench.activityBar.location` is `default`.
     pub(super) fn auxiliary_bar_part(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        div().size_full().flex().flex_col().overflow_hidden().child(self.gemini_chat_panel(window, cx))
+        div().size_full().flex().flex_col().overflow_hidden().child(self.agent_chat_panel(window, cx))
     }
 
     /// paneCompositePart.ts: the tabs that fit and the "..." item, the active view's actions and the part's global

@@ -204,7 +204,7 @@ pub mod quick_access;
 mod quick_open;
 mod readonly;
 mod search_actions;
-mod gemini_chat;
+mod agent_chat;
 mod side_bar;
 mod view_locations;
 mod view_panes;
@@ -364,7 +364,7 @@ pub struct Workbench {
     pub commands: Commands,
     /// MainThreadCommands `_commandRegistrations`: the host's registration of each id it registered.
     pub(crate) extension_commands: HashMap<String, crate::commands::Registration>,
-    pub(super) gemini_chat: gemini_chat::GeminiChatState,
+    pub(super) agent_chat: agent_chat::AgentChatState,
     /// Extension tests run: dialogs answer their default without showing (abstractFileDialogService.ts skipDialogs).
     pub skip_dialogs: bool,
     /// The extension stores of `extensions.stores`.
@@ -867,7 +867,7 @@ impl Workbench {
             host,
             commands: Commands::default(),
             extension_commands: HashMap::new(),
-            gemini_chat: gemini_chat::GeminiChatState::default(),
+            agent_chat: agent_chat::AgentChatState::new(cx),
             skip_dialogs: false,
             stores: exthost::stores::Stores::default(),
             host_colors: themes::host_color_scheme(cx),
@@ -1235,7 +1235,7 @@ impl Workbench {
         workbench.register_workspace_trust_editor_commands();
         workbench.register_appearance_customization_commands();
         workbench.register_host_commands();
-        workbench.register_gemini_chat_commands();
+        workbench.register_agent_chat_commands();
         workbench.set_part_hidden(layout::Part::AuxiliaryBar, false, cx);
         workbench.register_activation_error_commands();
         workbench.register_extension_bisect_commands();
