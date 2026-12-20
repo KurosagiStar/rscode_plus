@@ -645,6 +645,9 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
                 perf::mark("code/didCreateWorkbenchContributions/2");
                 cx.observe_window_appearance(window, |workbench, _, cx| workbench.host_color_scheme_changed(cx)).detach();
                 workbench::title_bar_style::refresh_on_decorations_change(window);
+                if matches!(window_bounds, gpui::WindowBounds::Maximized(_)) && !window.is_maximized() {
+                    window.zoom_window();
+                }
                 workbench.sync_app_icon();
                 workbench.apply_proxy_settings();
                 let window_logs = exthost::session::window_logs_path(&user_data);

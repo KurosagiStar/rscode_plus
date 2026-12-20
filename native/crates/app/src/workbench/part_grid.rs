@@ -504,7 +504,8 @@ impl Workbench {
         stored.unwrap_or(match part {
             Part::SideBar => self.folder.is_none(),
             Part::ActivityBar | Part::Editor => false,
-            Part::Panel | Part::AuxiliaryBar => true,
+            Part::Panel => true,
+            Part::AuxiliaryBar => false,
         })
     }
 

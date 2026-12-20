@@ -180,12 +180,16 @@ impl Workbench {
             Outcome::done()
         });
         self.commands.register("workbench.action.toggleAuxiliaryBar", |workbench, _, _, cx| {
-            let visible = workbench.is_part_visible(Part::AuxiliaryBar);
-            workbench.set_part_hidden(Part::AuxiliaryBar, visible, cx);
+            let next = !workbench.gemini_chat.visible;
+            workbench.gemini_chat.visible = next;
+            workbench.set_part_hidden(Part::AuxiliaryBar, !next, cx);
+            cx.notify();
             Outcome::done()
         });
         self.commands.register("workbench.action.closeAuxiliaryBar", |workbench, _, _, cx| {
+            workbench.gemini_chat.visible = false;
             workbench.set_part_hidden(Part::AuxiliaryBar, true, cx);
+            cx.notify();
             Outcome::done()
         });
         // The preconditions of MaximizeAuxiliaryBar and RestoreAuxiliaryBar are the setter's early return.
@@ -458,13 +462,7 @@ impl Workbench {
     /// other tooltip and the toolbar's `highlightToggledItems` background), then Hide Secondary Side Bar while
     /// `workbench.activityBar.location` is `default`.
     pub(super) fn auxiliary_bar_part(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let maximized = self.is_auxiliary_bar_maximized();
-        let maximize_title = if maximized { "Restore Secondary Side Bar" } else { "Maximize Secondary Side Bar" };
-        let mut actions = vec![("screen-full", maximize_title, "workbench.action.toggleMaximizedAuxiliaryBar", maximized)];
-        if self.setting("workbench.activityBar.location") == "default" {
-            actions.push(("close", "Hide Secondary Side Bar", "workbench.action.closeAuxiliaryBar", false));
-        }
-        self.pane_composite_part(Part::AuxiliaryBar, actions, window, cx)
+        div().size_full().flex().flex_col().overflow_hidden().child(self.gemini_chat_panel(window, cx))
     }
 
     /// paneCompositePart.ts: the tabs that fit and the "..." item, the active view's actions and the part's global
