@@ -124,9 +124,78 @@ impl InputBox {
         self.value.chars().skip(range.start).take(range.len()).collect()
     }
 
+    /// Returns `(clamped_char_index, byte_offset)` for `char_index` without allocating.
+    fn char_offset_to_byte(&self, char_index: usize) -> (usize, usize) {
+        let mut count = 0;
+        for (byte, _) in self.value.char_indices() {
+            if count == char_index {
+                return (count, byte);
+            }
+            count += 1;
+        }
+        (count, self.value.len())
+    }
+
     fn motion_target(&self, motion: Motion) -> usize {
-        let chars: Vec<char> = self.value.chars().collect();
-        let caret = self.selection.1.min(chars.len());
+        match motion {
+            Motion::ValueStart => return 0,
+            Motion::ValueEnd => return self.len(),
+            _ => {}
+        }
+        let (caret, caret_byte) = self.char_offset_to_byte(self.selection.1);
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        match motion {
+            Motion::Left => caret.saturating_sub(1),
+            Motion::Right => {
+                if caret_byte < self.value.len() {
+                    caret + 1
+                } else {
+                    caret
+                }
+            }
+            Motion::Home => self.value[..caret_byte].rfind('\n').map_or(0, |nl_byte| caret - self.value[nl_byte + 1..caret_byte].chars().count()),
+            Motion::End => match self.value[caret_byte..].find('\n') {
+                Some(rel_nl_byte) => caret + self.value[caret_byte..caret_byte + rel_nl_byte].chars().count(),
+                None => caret + self.value[caret_byte..].chars().count(),
+            },
+            Motion::WordLeft => {
+                let mut at = caret;
+                let mut iter = self.value[..caret_byte].chars().rev().peekable();
+                while iter.peek().is_some_and(|&c| !is_word(c)) {
+                    iter.next();
+                    at -= 1;
+                }
+                while iter.peek().is_some_and(|&c| is_word(c)) {
+                    iter.next();
+                    at -= 1;
+                }
+                at
+            }
+            Motion::WordRight => {
+                let mut at = caret;
+                let mut iter = self.value[caret_byte..].chars().peekable();
+                while iter.peek().is_some_and(|&c| !is_word(c)) {
+                    iter.next();
+                    at += 1;
+                }
+                while iter.peek().is_some_and(|&c| is_word(c)) {
+                    iter.next();
+                    at += 1;
+                }
+                at
+            }
+            Motion::ValueStart | Motion::ValueEnd => unreachable!(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{InputBox, Motion};
+
+    fn reference_motion_target(value: &str, caret: usize, motion: Motion) -> usize {
+        let chars: Vec<char> = value.chars().collect();
+        let caret = caret.min(chars.len());
         let is_word = |c: char| c.is_alphanumeric() || c == '_';
         match motion {
             Motion::Left => caret.saturating_sub(1),
@@ -156,5 +225,60 @@ impl InputBox {
                 at
             }
         }
+    }
+
+    #[test]
+    fn motion_target_matches_char_slice_reference_on_multiline_utf8() {
+        let sample = "zażółć gęślą_jaźń!\n\n日本語 foo_bar 🚀✨ -- baz\nlast line";
+        let len = sample.chars().count();
+        let motions = [
+            Motion::Left,
+            Motion::Right,
+            Motion::WordLeft,
+            Motion::WordRight,
+            Motion::Home,
+            Motion::End,
+            Motion::ValueStart,
+            Motion::ValueEnd,
+        ];
+        // Include out-of-bounds caret positions to verify clamping matches too.
+        for caret in 0..=len + 2 {
+            let mut input = InputBox::new(sample.to_string());
+            input.selection = (caret, caret);
+            for motion in motions {
+                assert_eq!(
+                    input.motion_target(motion),
+                    reference_motion_target(sample, caret, motion),
+                    "mismatch for motion {motion:?} at caret {caret}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn move_caret_and_selection_on_multiline_utf8() {
+        let mut input = InputBox::new("a😀b\nc🚀_d e".to_string());
+        input.selection = (0, 0);
+
+        input.move_caret(Motion::Right, false);
+        assert_eq!(input.selection, (1, 1));
+        input.move_caret(Motion::End, false);
+        assert_eq!(input.selection, (3, 3));
+        input.move_caret(Motion::Right, false);
+        assert_eq!(input.selection, (4, 4));
+        input.move_caret(Motion::WordRight, true);
+        assert_eq!(input.selection, (4, 5)); // "c"
+        input.move_caret(Motion::WordRight, true);
+        assert_eq!(input.selection, (4, 8)); // "c🚀_d"
+        assert_eq!(input.selected_text(), "c🚀_d");
+        // Collapsing selection with Left goes to selection start.
+        input.move_caret(Motion::Left, false);
+        assert_eq!(input.selection, (4, 4));
+        input.move_caret(Motion::ValueEnd, false);
+        assert_eq!(input.selection, (10, 10));
+        input.move_caret(Motion::Home, false);
+        assert_eq!(input.selection, (4, 4));
+        input.move_caret(Motion::ValueStart, false);
+        assert_eq!(input.selection, (0, 0));
     }
 }

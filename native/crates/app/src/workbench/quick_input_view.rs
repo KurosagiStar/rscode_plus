@@ -1270,14 +1270,25 @@ fn item_height(row: &Row) -> f32 {
 
 /// `$(name)` or `$(name~spin)` at the start of `chars`: the codicon name and the chars it spans.
 pub(super) fn icon_at(chars: &[char]) -> Option<(String, usize)> {
+    let (name, _, length) = icon_spec_at(chars)?;
+    Some((name, length))
+}
+
+/// `$(name)` or `$(name~modifier)` at the start of `chars`: the codicon name, whether it spins (`~spin`),
+/// and the chars it spans (themables.ts `ThemeIcon`).
+pub(super) fn icon_spec_at(chars: &[char]) -> Option<(String, bool, usize)> {
     if chars.len() < 4 || chars[0] != '$' || chars[1] != '(' {
         return None;
     }
     let close = chars.iter().position(|c| *c == ')')?;
     let inner: String = chars[2..close].iter().collect();
-    let name = inner.split('~').next().unwrap_or_default();
-    let valid = !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-    valid.then(|| (name.to_owned(), close + 1))
+    let (name, modifier) = match inner.split_once('~') {
+        Some((name, modifier)) => (name, Some(modifier)),
+        None => (inner.as_str(), None),
+    };
+    let valid_name = !name.is_empty() && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    let valid_modifier = modifier.is_none_or(|modifier| !modifier.is_empty() && modifier.chars().all(|c| c.is_ascii_alphabetic()));
+    (valid_name && valid_modifier).then(|| (name.to_owned(), modifier == Some("spin"), close + 1))
 }
 
 /// Chromium's `prefers-reduced-transparency: reduce`: the macOS Reduce Transparency setting, read on each call.

@@ -409,6 +409,7 @@ impl Workbench {
         // workspacesHistoryMainService.ts: entering a workspace adds it to the recently opened.
         crate::add_recently_opened(&mut self.shared_storage.lock().unwrap(), Some(&workspace), std::iter::empty());
         self.start_extension_hosts(window, cx);
+        self.show_trust_modal_on_start(window, cx);
     }
 
     /// DuplicateWorkspaceInNewWindowAction: an untitled workspace with this window's folders and its workspace

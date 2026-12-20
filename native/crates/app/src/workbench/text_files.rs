@@ -100,6 +100,10 @@ pub(super) struct TextFiles {
     /// editorService.ts `activeOutOfWorkspaceWatchers`, by watch id.
     pub(super) watched_files: HashMap<PathBuf, u64>,
     next_watch: u64,
+    /// Latest `reload_provider_model` generation per `(scheme, path)`, so an older in-flight
+    /// `resolveTextContent` reply cannot overwrite a newer reload or a reopened model.
+    provider_reload_generations: HashMap<(String, PathBuf), u64>,
+    next_provider_reload: u64,
     /// The model the group's code editor showed at the last editors change (`onDidChangeModel`).
     shown_model: Option<u32>,
 }
@@ -901,6 +905,7 @@ impl Workbench {
         self.text_files.stats.retain(|key, _| models.contains(key));
         self.text_files.orphaned.retain(|path| models.iter().any(|(scheme, open)| on_disk(scheme) && open == path));
         self.text_files.preferred_languages.retain(|key| models.contains(key));
+        self.text_files.provider_reload_generations.retain(|key, _| models.contains(key));
         self.watch_visible_file();
         let shown = self.editors.active().map(|editor| editor.model_id);
         if shown != std::mem::replace(&mut self.text_files.shown_model, shown) {
@@ -1060,6 +1065,47 @@ impl Workbench {
         self.update_model(scheme, path, &encoding::decode(&bytes, &encoding), true, cx);
         self.text_files.stats.insert(key, disk);
         cx.notify();
+    }
+
+    /// `FileService.onDidFilesChange` for a non-disk scheme (for example `git:`): reloads a clean open model
+    /// through its extension host provider (`resolveTextContent`) and applies the update via `update_model`.
+    pub(crate) fn reload_provider_model(&mut self, uri: &Value, cx: &mut Context<Self>) {
+        let Ok((scheme, path)) = super::host_requests::uri_parts(uri) else { return };
+        if on_disk(scheme) || scheme == "untitled" {
+            return;
+        }
+        let Some(model) = self.editors.model(scheme, &path) else { return };
+        if model.is_dirty() {
+            return;
+        }
+        let key = (scheme.to_owned(), path);
+        self.text_files.next_provider_reload = self.text_files.next_provider_reload.wrapping_add(1);
+        let generation = self.text_files.next_provider_reload;
+        self.text_files.provider_reload_generations.insert(key.clone(), generation);
+        let read = self.host.call("workbench", "resolveTextContent", vec![uri.clone()]);
+        cx.spawn(async move |workbench, cx| {
+            let Ok(Ok(content)) = read.await else { return };
+            let _ = workbench.update(cx, |workbench, cx| {
+                if workbench.text_files.provider_reload_generations.get(&key) != Some(&generation) {
+                    return;
+                }
+                let Some(model) = workbench.editors.model(&key.0, &key.1) else { return };
+                if model.is_dirty() {
+                    return;
+                }
+                let text = match content {
+                    Value::String(text) => text,
+                    Value::Array(_) => {
+                        let Ok(bytes) = serde_json::from_value::<Vec<u8>>(content) else { return };
+                        encoding::decode(&bytes, &model.document().encoding)
+                    }
+                    _ => return,
+                };
+                workbench.update_model(&key.0, &key.1, &text, true, cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 

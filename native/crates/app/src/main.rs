@@ -447,6 +447,8 @@ pub(crate) struct CliProfile {
     pub disable_extensions: bool,
     /// Each `--disable-extension <id>` of that command line.
     pub disabled_extensions: Vec<String>,
+    /// `--disable-workspace-trust` of the command line that opens the window.
+    pub disable_workspace_trust: bool,
 }
 
 impl CliProfile {
@@ -457,7 +459,8 @@ impl CliProfile {
         let session_arguments = workbench::unattended_restart::SESSION_ARGUMENTS.iter().any(|id| parsed.flag(id));
         let disable_extensions = parsed.flag("disable-extensions");
         let disabled_extensions = parsed.strings("disable-extension").into_iter().map(str::to_owned).collect();
-        CliProfile { name, temp: args.iter().any(|arg| arg == "--profile-temp"), session_arguments, launched_from_cli, disable_extensions, disabled_extensions }
+        let disable_workspace_trust = parsed.flag("disable-workspace-trust");
+        CliProfile { name, temp: args.iter().any(|arg| arg == "--profile-temp"), session_arguments, launched_from_cli, disable_extensions, disabled_extensions, disable_workspace_trust }
     }
 
     pub fn is_forced(&self) -> bool {
@@ -473,18 +476,19 @@ fn the_disable_flags_come_from_the_window_s_own_command_line() {
     let of = |args: &[&str]| {
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
         let profile = CliProfile::from_args(&args, false);
-        (profile.disable_extensions, profile.disabled_extensions)
+        (profile.disable_extensions, profile.disabled_extensions, profile.disable_workspace_trust)
     };
-    assert_eq!(of(&["code", "/work"]), (false, Vec::new()), "a window opened with no flag leaves every extension enabled");
-    assert_eq!(of(&["code", "--disable-extensions", "/work"]), (true, Vec::new()));
-    assert_eq!(of(&["code", "--disable-extension", "ms-python.python", "/work"]), (false, vec!["ms-python.python".to_owned()]));
+    assert_eq!(of(&["code", "/work"]), (false, Vec::new(), false), "a window opened with no flag leaves every extension enabled");
+    assert_eq!(of(&["code", "--disable-extensions", "/work"]), (true, Vec::new(), false));
+    assert_eq!(of(&["code", "--disable-workspace-trust", "/work"]), (false, Vec::new(), true));
+    assert_eq!(of(&["code", "--disable-extension", "ms-python.python", "/work"]), (false, vec!["ms-python.python".to_owned()], false));
     assert_eq!(
         of(&["code", "--disable-extension", "ms-python.python", "--disable-extension", "vscode.git", "/work"]),
-        (false, vec!["ms-python.python".to_owned(), "vscode.git".to_owned()]),
+        (false, vec!["ms-python.python".to_owned(), "vscode.git".to_owned()], false),
         "every `--disable-extension` of the command line is kept"
     );
     // A later flag-less window does not inherit the first launch's flags: its own command line is what it reads.
-    assert_eq!(of(&["code"]), (false, Vec::new()));
+    assert_eq!(of(&["code"]), (false, Vec::new(), false));
 }
 
 /// `open_window` from a window's command: a failure is logged, the other windows stay.
@@ -574,7 +578,7 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
     }
     let workspace_trust = workspace_trust::WorkspaceTrust::new(shared_storage.clone(), workspace_trust::Startup {
         // workspaceTrust.ts isWorkspaceTrustEnabled: only an explicit false turns the setting off.
-        enabled: !args.iter().any(|arg| arg == "--disable-workspace-trust") && setting("security.workspace.trust.enabled") != Some(json!(false)),
+        enabled: !(cli_profile.disable_workspace_trust || args.iter().any(|arg| arg == "--disable-workspace-trust")) && setting("security.workspace.trust.enabled") != Some(json!(false)),
         workspace: workspace.as_ref(),
         empty_window_trusted: setting("security.workspace.trust.emptyWindow") == Some(json!(true)),
         workspace_storage: &mut storage.workspace.lock().unwrap(),

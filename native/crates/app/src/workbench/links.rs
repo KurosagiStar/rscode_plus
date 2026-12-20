@@ -512,7 +512,7 @@ fn url_text(url: &Value, skip_encoding: bool) -> Option<String> {
 }
 
 /// `MarkdownString.appendText` of one line: `escapeMarkdownSyntaxTokens`, blanks as `&nbsp;`, `>` escaped.
-fn escape_markdown(text: &str) -> String {
+pub(super) fn escape_markdown(text: &str) -> String {
     let mut escaped = String::new();
     let leading_blanks = text.len() - text.trim_start_matches([' ', '\t']).len();
     for (index, character) in text.char_indices() {

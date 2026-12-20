@@ -113,7 +113,8 @@ fn same_named_repositories_show_their_shortened_parent_folders(cx: &mut TestAppC
         }
     });
     workbench.read_with(cx, |workbench, _| {
-        let descriptions: Vec<_> = workbench.scm_repositories().iter().map(|provider| workbench.scm_repository_description(provider)).collect();
+        let repositories = workbench.scm_repositories();
+        let descriptions: Vec<_> = repositories.iter().map(|provider| workbench.scm_repository_description(&repositories, provider)).collect();
         let label = |path: &str| Some(path.replace('/', std::path::MAIN_SEPARATOR_STR));
         assert_eq!(descriptions, [label("/w/a/\u{2026}"), label("/w/b/\u{2026}"), None]);
     });
@@ -134,6 +135,8 @@ fn a_status_bar_command_with_an_empty_id_is_not_clickable(cx: &mut TestAppContex
         assert_eq!(entry("status.scm.1").text, "$(sync~spin)");
         assert_eq!(entry("status.scm.1").command, None);
     });
+    cx.update(|window, cx| drop(window.draw(cx)));
+    assert!(cx.debug_bounds("codicon-sync-spin").is_some(), "the syncing SCM status bar item draws a spinning sync icon");
 }
 
 #[gpui::test]
@@ -229,6 +232,55 @@ fn the_repositories_rows_draw_inset_guides_and_more_actions(cx: &mut TestAppCont
     });
 }
 
+/// scmViewPane.ts `SCMActionButton` (#1210): the action button's chevron opens `secondaryCommands`, a separator
+/// between groups and labels without their icons (menu.ts `stripIcons`); its hover is button.ts `ButtonWithDropdown`'s
+/// "More Actions..."; and an entry runs its own command with its own arguments, as git's share `git.commit`.
+#[gpui::test]
+fn the_action_buttons_chevron_runs_a_secondary_command(cx: &mut TestAppContext) {
+    use crate::menus::MenuAction;
+    let (workbench, receiver, cx) = workbench_in("scm-action-button-dropdown", cx);
+    cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(768.)));
+    let commit = |title: &str, post: Value| json!({ "id": "git.commit", "title": title, "arguments": [0, Value::Null, post] });
+    workbench.update_in(cx, |workbench, window, cx| {
+        let command = exthost::session::ForwardedRequest { req: 1, proxy: "MainThreadCommands", method: "$registerCommand".into(), args: vec![json!("git.commit")] };
+        drop(workbench.handle_host_request(command, window, cx));
+        drop(workbench.handle_scm_request("$registerSourceControl", &register(0, "/w/zeta"), window, cx));
+        let button = json!({
+            "command": { "id": "git.commit", "title": "Commit" },
+            "secondaryCommands": [[commit("$(check) Commit", Value::Null), commit("$(arrow-up) Commit & Push", json!("git.push"))], [commit("$(sync) Commit & Sync", json!("git.sync"))]],
+            "enabled": true,
+        });
+        drop(workbench.handle_scm_request("$updateSourceControl", &[json!(0), json!({ "actionButton": button })], window, cx));
+        drop(workbench.execute_command("workbench.view.scm", vec![], window, cx));
+        workbench.set_part_hidden(crate::workbench::layout::Part::SideBar, false, cx);
+    });
+    cx.run_until_parked();
+    let chevron = cx.debug_bounds("scm-action-button-dropdown-0").expect("the button draws its chevron");
+    cx.simulate_mouse_move(chevron.center(), None, gpui::Modifiers::none());
+    cx.executor().advance_clock(std::time::Duration::from_millis(1500));
+    cx.run_until_parked();
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.hovers.shown_text().map(str::to_owned)).as_deref(), Some("More Actions..."));
+    cx.simulate_click(chevron.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+    workbench.read_with(cx, |workbench, _| {
+        let menu = workbench.context_menu.as_ref().expect("the chevron opens the menu");
+        let titles: Vec<_> = menu.levels[0]
+            .actions
+            .iter()
+            .map(|action| match action {
+                MenuAction::Command { title, .. } => title.as_str(),
+                _ => "-",
+            })
+            .collect();
+        assert_eq!(titles, ["Commit", "Commit & Push", "-", "Commit & Sync"]);
+    });
+    receiver.try_iter().for_each(drop);
+    workbench.update_in(cx, |workbench, window, cx| workbench.run_context_menu_item(0, 1, false, window, cx));
+    cx.run_until_parked();
+    let calls: Vec<_> = receiver.try_iter().filter(|message| message.method == "$executeContributedCommand").map(|message| message.args).collect();
+    assert_eq!(calls, [vec![json!("git.commit"), json!(0), Value::Null, json!("git.push")]]);
+}
+
 /// scmInputLayout.test.ts "root controls have symmetric insets without flattening nested controls" (#350697): with no
 /// repository rows, the input sits 8px in from its row on both sides; the row sits 4px in from the view.
 #[gpui::test]
@@ -292,6 +344,85 @@ fn the_scm_input_takes_line_breaks_and_grows_with_its_lines(cx: &mut TestAppCont
     assert_eq!(drawn(cx), field_height(2.));
 }
 
+/// scmInput.ts: the editor scrolls independently and yields the wheel at its bounds (`alwaysConsumeMouseWheel: false`).
+#[gpui::test]
+fn the_scm_input_scrolls_with_the_wheel(cx: &mut TestAppContext) {
+    use crate::workbench::input_box_view::InputId;
+    use gpui::{ScrollDelta, ScrollEvent, point, px};
+
+    let (workbench, _receiver, cx) = workbench_in("scm-input-wheel", cx);
+    cx.simulate_resize(gpui::size(px(1024.), px(768.)));
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.update_user_setting("scm.inputMaxLineCount", json!(3));
+        drop(workbench.handle_scm_request("$registerSourceControl", &register(0, "/w/repo"), window, cx));
+        let resources: Vec<_> = (1..=40)
+            .map(|handle| json!([handle, { "scheme": "file", "path": format!("/w/repo/{handle}.txt") }, [null, null], "Modified", false, false, "", null, null, null]))
+            .collect();
+        drop(workbench.handle_scm_request("$registerGroups", &[json!(0), json!([[2, "workingTree", "Changes", {}, false]]), json!([[2, [[0, 0, resources]]]])], window, cx));
+        drop(workbench.execute_command("workbench.view.scm", vec![], window, cx));
+        workbench.set_part_hidden(crate::workbench::layout::Part::SideBar, false, cx);
+        workbench.focus_scm_input(window, cx);
+        workbench.edit_scm_input(|input| input.set_value("one\ntwo\nthree\nfour\nfive\nsix".into()), window, cx);
+    });
+    let offsets = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| drop(window.draw(cx)));
+        let field = cx.debug_bounds("scm-input-field-0").unwrap();
+        workbench.read_with(cx, |workbench, _| {
+            (workbench.input_first_line(InputId::ScmInput).0 - f32::from(field.top()), workbench.scrollable_handle("scm-list").offset().y)
+        })
+    };
+    let wheel = |cx: &mut VisualTestContext, delta| {
+        let position = cx.debug_bounds("scm-input-field-0").unwrap().center();
+        cx.simulate_event(ScrollEvent { position, delta, ..Default::default() });
+    };
+    let trackpad = |dy| ScrollDelta::Pixels(point(px(0.), px(dy)));
+
+    let (bottom, list_top) = offsets(cx);
+    assert!(bottom < 3., "the caret begins at the end of the message");
+    let initial_shapes = workbench.read_with(cx, |workbench, _| (workbench.input_shape_count(InputId::ScmInput), workbench.input_wrap_shape_count(InputId::ScmInput)));
+    wheel(cx, ScrollDelta::Lines(point(0., 4.)));
+    assert_eq!(offsets(cx), (3., list_top), "the first line comes into view without moving the list");
+    assert_eq!(
+        workbench.read_with(cx, |workbench, _| (workbench.input_shape_count(InputId::ScmInput), workbench.input_wrap_shape_count(InputId::ScmInput))),
+        initial_shapes,
+        "wheel scrolling must not re-shape lines"
+    );
+    cx.simulate_keystrokes("left");
+    let (bottom, _) = offsets(cx);
+    assert!(bottom < 3., "moving the caret reveals it again");
+
+    wheel(cx, trackpad(200.));
+    let (top, _) = offsets(cx);
+    wheel(cx, trackpad(-16.));
+    assert_eq!(offsets(cx), (top - 20., list_top), "a 16px trackpad delta scrolls the input by 20px without moving the list");
+    wheel(cx, trackpad(-200.));
+    assert_eq!(offsets(cx).1, list_top, "the box consumes the wheel while it can scroll");
+    assert_eq!(
+        workbench.read_with(cx, |workbench, _| (workbench.input_shape_count(InputId::ScmInput), workbench.input_wrap_shape_count(InputId::ScmInput))),
+        initial_shapes,
+        "wheel scrolling and caret reveal must not re-shape lines"
+    );
+
+    // A single long wrapped line past `scm.inputMaxLineCount` also scrolls with the wheel without re-shaping.
+    workbench.update_in(cx, |workbench, window, cx| workbench.edit_scm_input(|input| input.set_value(format!("{LONG_LINE} {LONG_LINE}")), window, cx));
+    let (wrapped_bottom, _) = offsets(cx);
+    assert!(wrapped_bottom < 3., "the caret at the end of a long wrapped line scrolls past the top");
+    let wrapped_shapes = workbench.read_with(cx, |workbench, _| (workbench.input_shape_count(InputId::ScmInput), workbench.input_wrap_shape_count(InputId::ScmInput)));
+    wheel(cx, ScrollDelta::Lines(point(0., 10.)));
+    assert_eq!(offsets(cx), (3., list_top), "wheel scrolling brings the first wrapped row back to the top");
+    wheel(cx, trackpad(-200.));
+    assert_eq!(offsets(cx).1, list_top, "the wrapped box consumes the wheel while it can scroll");
+    assert_eq!(
+        workbench.read_with(cx, |workbench, _| (workbench.input_shape_count(InputId::ScmInput), workbench.input_wrap_shape_count(InputId::ScmInput))),
+        wrapped_shapes,
+        "wheel scrolling a wrapped line must not re-shape or re-wrap"
+    );
+
+    wheel(cx, trackpad(-40.));
+    assert!(offsets(cx).1 < list_top, "the enclosing list scrolls when the box reaches the bottom");
+}
+
 /// scmInput.ts: the input editor draws its first line, caret and placeholder at its 2px top padding however tall
 /// `scm.inputMinLineCount` makes it, so Enter adds a line below without moving them, and its glyphs take
 /// `scm.inputFontSize` with the line height (review of #763).
@@ -328,6 +459,117 @@ fn the_scm_input_keeps_its_first_line_at_the_top_in_its_font_size(cx: &mut TestA
     });
     // Two lines of 30px (20 times 1.5).
     assert_eq!(first_line(&workbench, cx), (3., 20., 2. * 30. + 4. + 2.));
+}
+
+/// A window with two repositories and the first one's SCM input focused.
+fn wrapping_input<'a>(name: &str, cx: &'a mut TestAppContext) -> (gpui::Entity<Workbench>, &'a mut VisualTestContext) {
+    let (workbench, _receiver, cx) = workbench_in(name, cx);
+    cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(768.)));
+    workbench.update_in(cx, |workbench, window, cx| {
+        drop(workbench.handle_scm_request("$registerSourceControl", &register(0, "/w/zeta"), window, cx));
+        drop(workbench.handle_scm_request("$registerSourceControl", &register(1, "/w/alpha"), window, cx));
+        drop(workbench.execute_command("workbench.view.scm", vec![], window, cx));
+        workbench.set_part_hidden(crate::workbench::layout::Part::SideBar, false, cx);
+        workbench.focus_scm_input(window, cx);
+    });
+    cx.run_until_parked();
+    (workbench, cx)
+}
+
+fn drawn_rows(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) -> (Vec<String>, usize) {
+    cx.run_until_parked();
+    let (rows, row, _) = workbench.read_with(cx, |workbench, _| workbench.input_drawn_rows(crate::workbench::input_box_view::InputId::ScmInput));
+    (rows, row)
+}
+
+const LONG_LINE: &str = "Wrap the long lines of the commit message input as VS Code does, so that all of a long subject shows while it is typed";
+
+/// scmInput.ts (rscode#1170): `wordWrap: 'on'` shows a long line in several rows between words, the input is as high as
+/// its rows, also of a repository it does not edit, and the value keeps its one line; `"[scminput]": {
+/// "editor.wordWrap": "off" }` turns it off, `editor.wordWrap` alone does not.
+#[gpui::test]
+fn the_scm_input_wraps_long_lines_and_grows_with_their_rows(cx: &mut TestAppContext) {
+    let (workbench, cx) = wrapping_input("scm-input-wrap", cx);
+    let height = |handle: u64, cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        let selector = if handle == 0 { "scm-input-field-0" } else { "scm-input-field-1" };
+        f32::from(cx.debug_bounds(selector).expect("the view draws the input").size.height)
+    };
+    let field_height = |rows: usize| rows as f32 * 20. + 4. + 2.;
+    cx.simulate_input(LONG_LINE);
+    let (rows, caret_row) = drawn_rows(&workbench, cx);
+    assert!(rows.len() > 2, "{rows:?}");
+    assert_eq!(rows.concat(), LONG_LINE);
+    assert!(rows[..rows.len() - 1].iter().all(|row| row.ends_with(' ')), "rows break between words: {rows:?}");
+    assert_eq!(caret_row, rows.len() - 1);
+    assert_eq!(height(0, cx), field_height(rows.len()));
+    assert_eq!(workbench.read_with(cx, |workbench, _| workbench.scm.model.provider(0).unwrap().input.value.clone()), LONG_LINE);
+
+    workbench.update_in(cx, |workbench, window, cx| {
+        drop(workbench.handle_scm_request("$setInputBoxValue", &[json!(1), json!(LONG_LINE)], window, cx));
+        cx.notify();
+    });
+    assert_eq!(height(1, cx), field_height(rows.len()), "the other repository's input wraps too");
+
+    // No break between words: between characters.
+    workbench.update_in(cx, |workbench, window, cx| workbench.edit_scm_input(|input| input.set_value("x".repeat(200)), window, cx));
+    let (rows, _) = drawn_rows(&workbench, cx);
+    assert!(rows.len() > 2 && rows.concat() == "x".repeat(200), "{rows:?}");
+
+    let set = |key: &str, value: Value, cx: &mut VisualTestContext| {
+        workbench.update_in(cx, |workbench, _, cx| {
+            workbench.update_user_setting(key, value);
+            cx.notify();
+        })
+    };
+    set("editor.wordWrap", json!("off"), cx);
+    assert_eq!(drawn_rows(&workbench, cx).0, rows);
+    set("[scminput]", json!({ "editor.wordWrap": "off" }), cx);
+    assert_eq!(drawn_rows(&workbench, cx).0, ["x".repeat(200)]);
+    assert_eq!(height(0, cx), field_height(1));
+}
+
+/// cursorMoveCommands.ts over wrapped rows: Up and Down go by rows, Home and End to the row's edge and then the line's, and
+/// a press past a row's end keeps the caret in that row, without re-shaping cached wrapped rows.
+#[gpui::test]
+fn the_scm_inputs_caret_moves_by_wrapped_rows(cx: &mut TestAppContext) {
+    use crate::workbench::input_box_view::InputId;
+    let (workbench, cx) = wrapping_input("scm-input-rows", cx);
+    cx.simulate_input(LONG_LINE);
+    let (rows, last) = drawn_rows(&workbench, cx);
+    let initial_shapes = workbench.read_with(cx, |workbench, _| (workbench.input_shape_count(InputId::ScmInput), workbench.input_wrap_shape_count(InputId::ScmInput)));
+    let caret = |cx: &mut VisualTestContext| {
+        let row = drawn_rows(&workbench, cx).1;
+        (workbench.read_with(cx, |workbench, _| workbench.scm.input.selection), row)
+    };
+    let start = |row: usize| rows[..row].concat().chars().count();
+    let at = |index: usize| (index, index);
+
+    cx.simulate_keystrokes("home");
+    assert_eq!(caret(cx), (at(start(last)), last));
+    cx.simulate_keystrokes("up");
+    assert_eq!(caret(cx), (at(start(last - 1)), last - 1));
+    cx.simulate_keystrokes("end");
+    assert_eq!(caret(cx), (at(start(last)), last - 1), "the end of the row is the next one's start");
+    cx.simulate_keystrokes("down");
+    assert_eq!(caret(cx).1, last);
+    cx.simulate_keystrokes("up up home home");
+    assert_eq!(caret(cx), (at(0), 0));
+    cx.simulate_keystrokes("shift-end");
+    assert_eq!(caret(cx), ((0, start(1)), 0));
+    cx.simulate_keystrokes("end end");
+    assert_eq!(caret(cx), (at(LONG_LINE.len()), last), "from the row's end to the line's");
+
+    cx.simulate_keystrokes("home home");
+    cx.run_until_parked();
+    let row = workbench.read_with(cx, |workbench, _| workbench.input_drawn_rows(InputId::ScmInput).2);
+    let field = cx.debug_bounds("scm-input-field-0").unwrap();
+    cx.simulate_click(gpui::point(field.right() - gpui::px(9.), row.y), gpui::Modifiers::default());
+    assert_eq!(caret(cx), (at(start(1)), 0));
+    let after_moves = workbench.read_with(cx, |workbench, _| (workbench.input_shape_count(InputId::ScmInput), workbench.input_wrap_shape_count(InputId::ScmInput)));
+    assert_eq!(after_moves, initial_shapes, "caret moves and clicks across wrapped rows must not re-shape");
+    cx.simulate_input("!");
+    assert_eq!(caret(cx).0, at(start(1) + 1), "typing goes on at the next row's start");
 }
 
 /// snippetController2 in scmInput.ts (#966): `editor.action.insertSnippet` with the SCM input focused writes the snippet
@@ -835,4 +1077,140 @@ fn scm_input_keeps_gits_localized_hint_and_substitutes_the_configured_binding(cx
         assert_eq!(workbench.scm_input_placeholder(&input.placeholder), "Wiadomość na Changes (F8)");
         assert_eq!(workbench.scm_input_placeholder("Changes"), "Changes");
     });
+}
+
+#[gpui::test]
+fn scm_input_caret_movement_reuses_cached_shaped_lines(cx: &mut TestAppContext) {
+    use crate::workbench::input_box_view::InputId;
+    let (workbench, _receiver, cx) = workbench_in("scm-input-shape-cache", cx);
+    cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(768.)));
+    let message = (0..30).map(|i| format!("line {i:02}: commit message body with café 🚀")).collect::<Vec<_>>().join("\n");
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.update_user_setting("scm.inputMaxLineCount", json!(4));
+        drop(workbench.handle_scm_request("$registerSourceControl", &register(0, "/w/zeta"), window, cx));
+        drop(workbench.execute_command("workbench.view.scm", vec![], window, cx));
+        workbench.set_part_hidden(crate::workbench::layout::Part::SideBar, false, cx);
+        workbench.focus_scm_input(window, cx);
+        workbench.edit_scm_input(|input| input.set_value(message), window, cx);
+    });
+    cx.run_until_parked();
+    let initial_rows = drawn_rows(&workbench, cx).0.len();
+    assert!(initial_rows >= 30, "expected at least 30 wrapped rows, got {initial_rows}");
+    let initial_shapes = workbench.read_with(cx, |workbench, _| workbench.input_shape_count(InputId::ScmInput));
+    let initial_wrap_shapes = workbench.read_with(cx, |workbench, _| workbench.input_wrap_shape_count(InputId::ScmInput));
+    assert_eq!(initial_shapes, initial_rows, "initial paint should shape all wrapped rows once");
+
+    // Caret moves, selection changes, and blink/redraw ticks must reuse cached ShapedLines with zero re-shaping.
+    for keystroke in ["left", "left", "up", "up", "up", "up", "up", "home", "end", "shift-left", "alt-left", "alt-right", "down", "right"] {
+        cx.simulate_keystrokes(keystroke);
+        cx.run_until_parked();
+    }
+    workbench.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    let after_moves = workbench.read_with(cx, |workbench, _| workbench.input_shape_count(InputId::ScmInput));
+    let after_wrap_moves = workbench.read_with(cx, |workbench, _| workbench.input_wrap_shape_count(InputId::ScmInput));
+    assert_eq!(after_moves, initial_shapes, "caret moves and redraws must not re-shape lines");
+    assert_eq!(after_wrap_moves, initial_wrap_shapes, "caret moves and redraws must not re-wrap lines");
+
+    // Changing text invalidates the cache.
+    cx.simulate_input("!");
+    cx.run_until_parked();
+    let edited_rows = drawn_rows(&workbench, cx).0.len();
+    let after_edit = workbench.read_with(cx, |workbench, _| workbench.input_shape_count(InputId::ScmInput));
+    assert_eq!(after_edit, initial_shapes + edited_rows, "text edit must invalidate the shape cache");
+
+    // Changing font size invalidates the cache.
+    workbench.update_in(cx, |workbench, _, cx| {
+        workbench.update_user_setting("scm.inputFontSize", json!(18));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let larger_rows = drawn_rows(&workbench, cx).0.len();
+    let after_font_size = workbench.read_with(cx, |workbench, _| workbench.input_shape_count(InputId::ScmInput));
+    assert_eq!(after_font_size, after_edit + larger_rows, "font size change must invalidate the shape cache");
+}
+
+/// Issue #396: revealing a selected resource across many nested repositories scrolls directly without disabling
+/// virtualization, and offscreen repository inputs and action buttons are not materialized.
+#[gpui::test]
+fn revealing_an_scm_resource_in_many_repositories_keeps_virtualization(cx: &mut TestAppContext) {
+    let (workbench, _receiver, cx) = workbench_in("scm-many-repos-reveal", cx);
+    let action_button = json!({ "command": { "id": "git.commit", "title": "Commit" }, "enabled": true });
+    workbench.update_in(cx, |workbench, window, cx| {
+        for repo in 0..24u64 {
+            let root = format!("/w/nested/repo-{repo:02}");
+            drop(workbench.handle_scm_request("$registerSourceControl", &register(repo, &root), window, cx));
+            drop(workbench.handle_scm_request("$updateSourceControl", &[json!(repo), json!({ "actionButton": action_button })], window, cx));
+            let resources: Vec<Value> = (1..=50u64)
+                .map(|handle| json!([handle, { "scheme": "file", "path": format!("{root}/file{handle:03}.txt") }, [null, null], "Modified", false, false, "", null, null, null]))
+                .collect();
+            drop(workbench.handle_scm_request("$registerGroups", &[json!(repo), json!([[1, "workingTree", "Changes", {}, false]]), json!([[1, [[0, 0, resources]]]])], window, cx));
+        }
+        drop(workbench.execute_command("workbench.view.scm", Vec::new(), window, cx));
+    });
+    let draw = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| drop(window.draw(cx)));
+    };
+    draw(cx);
+    assert!(cx.debug_bounds("scm-input-field-0").is_some(), "top repository input is drawn");
+    assert!(cx.debug_bounds("scm-action-button-0").is_some(), "top repository action button is drawn");
+    assert!(cx.debug_bounds("scm-resource-0-1-1").is_some(), "top repository resource is drawn");
+    assert!(cx.debug_bounds("scm-input-field-23").is_none(), "offscreen repository input is virtualized");
+    assert!(cx.debug_bounds("scm-action-button-23").is_none(), "offscreen repository action button is virtualized");
+    assert!(cx.debug_bounds("scm-resource-23-1-50").is_none(), "offscreen repository resource is virtualized");
+
+    workbench.update(cx, |workbench, cx| {
+        workbench.scm.selected = Some((12, 1, Some(25)));
+        workbench.scm.reveal_selected.set(true);
+        cx.notify();
+    });
+    // Frame 1 computes the scroll offset without disabling virtualization.
+    draw(cx);
+    assert!(cx.debug_bounds("scm-input-field-23").is_none(), "reveal frame must keep virtualization enabled");
+    assert!(cx.debug_bounds("scm-resource-23-1-50").is_none(), "reveal frame must not materialize distant resources");
+
+    // Frame 2 draws the revealed row at the new scroll offset while keeping distant rows virtualized.
+    draw(cx);
+    assert!(cx.debug_bounds("scm-resource-12-1-25").is_some(), "the revealed row is drawn");
+    assert!(cx.debug_bounds("scm-input-field-0").is_none(), "rows above the revealed viewport are virtualized");
+    assert!(cx.debug_bounds("scm-action-button-0").is_none(), "action buttons above the revealed viewport are virtualized");
+    assert!(cx.debug_bounds("scm-input-field-23").is_none(), "rows below the revealed viewport are virtualized");
+    assert!(cx.debug_bounds("scm-action-button-23").is_none(), "action buttons below the revealed viewport are virtualized");
+}
+
+/// Offscreen repository inputs and action buttons keep their exact height in the virtualized spacer so scrolling to
+/// the bottom lands flush on the last row.
+#[gpui::test]
+fn offscreen_repository_inputs_and_action_buttons_preserve_scroll_height(cx: &mut TestAppContext) {
+    use crate::workbench::list_scroll::ListId;
+
+    let (workbench, _receiver, cx) = workbench_in("scm-many-repos-height", cx);
+    let action_button = json!({ "command": { "id": "git.commit", "title": "Commit" }, "enabled": true });
+    workbench.update_in(cx, |workbench, window, cx| {
+        for repo in 0..24u64 {
+            let root = format!("/w/nested/repo-{repo:02}");
+            drop(workbench.handle_scm_request("$registerSourceControl", &register(repo, &root), window, cx));
+            drop(workbench.handle_scm_request("$updateSourceControl", &[json!(repo), json!({ "actionButton": action_button })], window, cx));
+            let resources: Vec<Value> = (1..=10u64)
+                .map(|handle| json!([handle, { "scheme": "file", "path": format!("{root}/file{handle:02}.txt") }, [null, null], "Modified", false, false, "", null, null, null]))
+                .collect();
+            drop(workbench.handle_scm_request("$registerGroups", &[json!(repo), json!([[1, "workingTree", "Changes", {}, false]]), json!([[1, [[0, 0, resources]]]])], window, cx));
+        }
+        drop(workbench.execute_command("workbench.view.scm", Vec::new(), window, cx));
+    });
+    let draw = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| drop(window.draw(cx)));
+    };
+    draw(cx);
+    workbench.update(cx, |workbench, cx| workbench.set_list_scroll(ListId::Scrollable("scm-list"), gpui::point(0., 1e6), cx));
+    draw(cx);
+    let list = workbench.read_with(cx, |workbench, _| workbench.scrollable_handle("scm-list").bounds());
+    let last = cx.debug_bounds("scm-resource-23-1-10").expect("the last repository's last row is drawn");
+    assert_eq!(last.bottom(), list.bottom(), "offscreen inputs and action buttons keep their exact height");
+    assert!(cx.debug_bounds("scm-input-field-23").is_some(), "the bottom repository's input is drawn");
+    assert!(cx.debug_bounds("scm-action-button-23").is_some(), "the bottom repository's action button is drawn");
+    assert!(cx.debug_bounds("scm-input-field-0").is_none(), "the top repository's input is virtualized");
+    assert!(cx.debug_bounds("scm-action-button-0").is_none(), "the top repository's action button is virtualized");
 }

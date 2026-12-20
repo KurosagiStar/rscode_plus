@@ -487,7 +487,7 @@ fn uppercase(inline: &Inline) -> Inline {
             _ => char,
         }
     });
-    Inline { text: text.collect(), spans: inline.spans.clone(), icons: inline.icons.clone() }
+    Inline { text: text.collect(), spans: inline.spans.clone(), icons: inline.icons.clone(), labels: inline.labels }
 }
 
 fn snippet_height(editor: &OpenEditor, line_height: f32) -> f32 {
@@ -547,7 +547,7 @@ fn snippets(blocks: &[Block]) -> Vec<(String, String)> {
 
 /// marked with no HTML and untrusted links: `command:` links render as their text, as domSanitize leaves them.
 fn parse(text: &str) -> Vec<Block> {
-    crate::markdown::parse(&MarkdownString { value: text, is_trusted: &Value::Bool(false), support_theme_icons: false })
+    crate::markdown::parse(&MarkdownString { value: text, is_trusted: &Value::Bool(false), support_theme_icons: false, support_html: false })
 }
 
 /// walkThroughPart.ts `expandMacros`: each `kb(command)` becomes its keybinding's label in a `.shortcut`, or

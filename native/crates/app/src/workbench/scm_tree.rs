@@ -29,6 +29,13 @@ pub enum TreeRow {
     Resource { index: usize, depth: usize },
 }
 
+/// The view mode settings that shape a group's rows, read once per frame in `scm_changes_pane`.
+pub(super) struct ScmViewMode {
+    pub(super) tree: bool,
+    pub(super) sort_key: String,
+    pub(super) compact: bool,
+}
+
 impl Workbench {
     pub(super) fn register_scm_view_mode_commands(&mut self) {
         for (ids, mode) in [(["workbench.scm.action.setListViewMode", "workbench.scm.action.setListViewModeNavigation"], "list"), (["workbench.scm.action.setTreeViewMode", "workbench.scm.action.setTreeViewModeNavigation"], "tree")] {
@@ -117,22 +124,27 @@ impl Workbench {
         stored.unwrap_or_else(|| self.setting("scm.defaultViewSortKey").as_str().unwrap_or("path").to_string())
     }
 
-    /// The rows of one group's resources in the current view mode, every folder expanded; `visible_rows` hides what the
-    /// collapsed folders cover. Built once for each state of the resources and of the settings the rows come from, not
-    /// in every frame: sorting or building the tree of every resource costs time in proportion to the group, while a
-    /// frame draws the few dozen rows in view.
-    pub(super) fn scm_rows(&self, provider: u64, group: &Group, root: &Path) -> Rc<Vec<TreeRow>> {
+    /// The view mode settings read once per frame so per-group row lookups do not re-lock storage and settings.
+    pub(super) fn scm_view_mode(&self) -> ScmViewMode {
         let tree = self.scm_tree_mode();
         // The sort key orders the list only, and the root and the compaction shape the tree only.
         let sort_key = if tree { String::new() } else { self.scm_sort_key() };
         let compact = tree && self.setting("scm.compactFolders") != json!(false);
-        let key = RowsKey { revision: group.revision, tree, sort_key: &sort_key, compact, root: if tree { root } else { Path::new("") } };
+        ScmViewMode { tree, sort_key, compact }
+    }
+
+    /// The rows of one group's resources in `mode`, every folder expanded; `visible_rows` hides what the
+    /// collapsed folders cover. Built once for each state of the resources and of the settings the rows come from, not
+    /// in every frame: sorting or building the tree of every resource costs time in proportion to the group, while a
+    /// frame draws the few dozen rows in view.
+    pub(super) fn scm_rows(&self, provider: u64, group: &Group, root: &Path, mode: &ScmViewMode) -> Rc<Vec<TreeRow>> {
+        let key = RowsKey { revision: group.revision, tree: mode.tree, sort_key: &mode.sort_key, compact: mode.compact, root: if mode.tree { root } else { Path::new("") } };
         self.scm.row_cache.borrow_mut().rows((provider, group.handle), &key, || {
-            if !tree {
-                return list_rows(&group.resources, &sort_key);
+            if !mode.tree {
+                return list_rows(&group.resources, &mode.sort_key);
             }
             let paths: Vec<PathBuf> = group.resources.iter().map(resource_path).collect();
-            tree_rows(root, &paths, compact, &|_| false)
+            tree_rows(root, &paths, mode.compact, &|_| false)
         })
     }
 }
