@@ -375,12 +375,101 @@ fn the_command_center_clears_the_menu_bar_in_a_narrow_window(cx: &mut TestAppCon
     let center = cx.debug_bounds("command-center-center").expect("the command center is drawn");
     let back = cx.debug_bounds("workbench.action.navigateBack").expect("the back button is drawn");
     assert!(back.right() <= center.left(), "back {back:?} center {center:?}");
-    // The custom menu bar's last title before Help is Terminal (menubar-6); macOS has the native menu instead.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let overflow = cx.debug_bounds("menubar-overflow").expect("the folded menus are drawn");
+        assert!(overflow.right() <= back.left(), "overflow {overflow:?} back {back:?} center {center:?}");
+    }
+    // The custom menu bar's last title before Help is Terminal (menubar-6) when there is no overflow.
+    #[cfg(target_os = "linux")]
     {
         let terminal = cx.debug_bounds("menubar-6").expect("the Terminal menu is drawn");
         assert!(terminal.right() <= back.left(), "terminal {terminal:?} back {back:?} center {center:?}");
     }
     assert!(center.right() <= px(760.), "center {center:?}");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// menubar.ts `updateOverflowAction` and `showCustomMenu`: folding keeps the menu order and the hidden mnemonics.
+#[cfg(target_os = "windows")]
+#[gpui::test]
+fn the_windows_menu_bar_overflows_before_the_command_center_and_restores_on_resize(cx: &mut TestAppContext) {
+    let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
+    let themes = scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
+    let theme = load_theme(&[themes], "Dark Modern").unwrap();
+    let user = std::env::temp_dir().join(format!("code-gpui-windows-menubar-overflow-{}", std::process::id())).join("User");
+    let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), user, None)));
+    let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, Languages::new(&[]), settings, HostSync::new(std::sync::mpsc::channel().0), cx));
+    let selectors = ["menubar-0", "menubar-1", "menubar-2", "menubar-3", "menubar-4", "menubar-5", "menubar-6", "menubar-7"];
+    let names = ["File", "Edit", "Selection", "View", "Go", "Run", "Terminal", "Help"];
+    let resize = |width, cx: &mut VisualTestContext| {
+        cx.simulate_resize(gpui::size(px(width), px(600.)));
+        cx.run_until_parked();
+    };
+    let check_wide = |cx: &mut VisualTestContext| {
+        assert!(cx.debug_bounds("menubar-overflow").is_none());
+        assert!(selectors.iter().all(|selector| cx.debug_bounds(selector).is_some()));
+        let help = cx.debug_bounds("menubar-7").unwrap();
+        let back = cx.debug_bounds("workbench.action.navigateBack").unwrap();
+        assert!(help.right() <= back.left(), "help {help:?} back {back:?}");
+        help
+    };
+    let check_folded = |cx: &mut VisualTestContext| {
+        let overflow = cx.debug_bounds("menubar-overflow").expect("the overflow button is drawn");
+        let back = cx.debug_bounds("workbench.action.navigateBack").unwrap();
+        let forward = cx.debug_bounds("workbench.action.navigateForward").unwrap();
+        let center = cx.debug_bounds("command-center-center").unwrap();
+        assert!(overflow.right() <= back.left() && back.right() <= forward.left() && forward.right() <= center.left());
+        let shown = selectors.iter().take_while(|selector| cx.debug_bounds(selector).is_some()).count();
+        assert!(shown < selectors.len(), "a narrow title bar folds at least one menu");
+        assert!(selectors[shown..].iter().all(|selector| cx.debug_bounds(selector).is_none()));
+        for selector in &selectors[..shown] {
+            assert!(cx.debug_bounds(selector).unwrap().right() <= overflow.left());
+        }
+        (shown, overflow)
+    };
+    let popup_titles = |cx: &mut VisualTestContext| workbench.read_with(cx, |workbench, _| {
+        let menu = workbench.context_menu.as_ref().expect("the menubar popup is open");
+        assert!(menu.menubar);
+        menu.levels[0].actions.iter().map(|action| match action {
+            MenuAction::Submenu { title, .. } => crate::menus::mnemonic_menu_label(title),
+            other => panic!("expected a folded menu, got {other:?}"),
+        }).collect::<Vec<_>>()
+    });
+
+    // At 13px GPUI's NoopTextSystem needs 430px for the eight padded titles, plus 35px for the app icon.
+    let wide = 1920.;
+    resize(wide, cx);
+    let help = check_wide(cx);
+    cx.simulate_click(help.center(), Modifiers::default());
+    let help_actions = workbench.read_with(cx, |workbench, _| workbench.context_menu.as_ref().unwrap().levels[0].actions.clone());
+    cx.simulate_keystrokes("escape escape");
+
+    resize(1055., cx);
+    let (shown, overflow) = check_folded(cx);
+    cx.simulate_click(overflow.center(), Modifiers::default());
+    assert_eq!(popup_titles(cx), names[shown..]);
+    cx.simulate_keystrokes("escape escape");
+    assert!(shown > 0, "the window still fits a top-level menu before the overflow");
+    cx.simulate_modifiers_change(Modifiers::alt());
+    cx.simulate_modifiers_change(Modifiers::none());
+    cx.simulate_keystrokes("left enter");
+    assert_eq!(popup_titles(cx), names[shown..]);
+    cx.simulate_keystrokes("escape escape");
+
+    resize(700., cx);
+    let (narrower, _) = check_folded(cx);
+    assert!(narrower < shown, "shrinking the window folds more titles");
+    cx.simulate_keystrokes("alt-h");
+    assert_eq!(popup_titles(cx), names[narrower..]);
+    workbench.read_with(cx, |workbench, _| {
+        let menu = workbench.context_menu.as_ref().unwrap();
+        assert_eq!(menu.levels.len(), 2);
+        assert_eq!(menu.levels[1].parent, Some(names.len() - narrower - 1));
+        assert_eq!(menu.levels[1].actions, help_actions);
+    });
+
+    resize(wide, cx);
+    check_wide(cx);
+    assert!(workbench.read_with(cx, |workbench, _| workbench.context_menu.is_none()));
 }

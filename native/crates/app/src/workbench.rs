@@ -1803,6 +1803,23 @@ impl Workbench {
             );
         // titlebarPart.ts `updateStyles`: an auxiliary title bar keeps `titleBar.border` under the modern UI.
         let border = self.theme.color("titleBar.border").filter(|_| auxiliary);
+        let left = if OS == Os::Windows && !auxiliary && command_center_visible {
+            let workbench = cx.entity();
+            let min_width = self.title_bar_left_min_width(window);
+            let menu_context = context.into_inner();
+            // Use the actual flex allocation before the center toolbar, including the space its navigation buttons
+            // and the right-side controls take. The menu titles must not set the left area's intrinsic width.
+            gpui::container_query(move |size, window, cx| {
+                workbench.update(cx, |workbench, cx| {
+                    workbench.title_bar_left(false, foreground, menu_context.as_ref(), Some(size.width), window, cx).w_full().h_full().opacity(opacity)
+                })
+            })
+            .flex_grow(1.).flex_basis(px(0.)).min_w(min_width).h_full().into_any_element()
+        } else if OS != Os::Macintosh {
+            self.title_bar_left(auxiliary, foreground, global_context, None, window, cx).flex_grow(1.).flex_basis(px(0.)).h_full().opacity(opacity).into_any_element()
+        } else {
+            div().flex_grow(1.).flex_basis(px(0.)).into_any_element()
+        };
         div()
             .debug_selector(|| "titlebar".into())
             .relative()
@@ -1813,10 +1830,7 @@ impl Workbench {
             .when_some(border, |bar, border| bar.border_b_1().border_color(border))
             // titlebarPart.ts `createContentArea` off macOS: the app icon and the custom menu bar (`title_bar_left`)
             // in the growing left area; on macOS an empty area of the same weight keeps the center centered.
-            .map(|bar| match OS != Os::Macintosh {
-                true => bar.child(self.title_bar_left(auxiliary, foreground, global_context, window, cx).flex_grow(1.).flex_basis(px(0.)).h_full().opacity(opacity)),
-                false => bar.child(div().flex_grow(1.).flex_basis(px(0.))),
-            })
+            .child(left)
             .child(center)
             .child(right)
             // titlebarPart.ts on Windows: the window controls at the right, and the rest of the bar Windows' caption,
