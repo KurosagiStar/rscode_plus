@@ -266,6 +266,55 @@ fn default_mode() -> usize {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct UsageEntry {
+    pub provider: String,
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub ts: u64,
+}
+
+fn usage_path() -> Option<PathBuf> {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    Some(PathBuf::from(home).join(".rscode").join("usage.json"))
+}
+
+fn load_usage() -> Vec<UsageEntry> {
+    usage_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_usage(entries: &[UsageEntry]) {
+    if let Some(path) = usage_path() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(entries) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+}
+
+fn usage_summary(entries: &[UsageEntry], provider: &str) -> (u64, u64, u64, u64) {
+    let now = now_unix_secs();
+    let (mut h5, mut d1, mut d7, mut d30) = (0u64, 0u64, 0u64, 0u64);
+    for e in entries {
+        if !provider.is_empty() && e.provider != provider {
+            continue;
+        }
+        let total = e.input_tokens + e.output_tokens;
+        let age = now.saturating_sub(e.ts);
+        if age <= 5 * 3600 { h5 += total; }
+        if age <= 86400 { d1 += total; }
+        if age <= 7 * 86400 { d7 += total; }
+        if age <= 30 * 86400 { d30 += total; }
+    }
+    (h5, d1, d7, d30)
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct AiPrefs {
     #[serde(default)]
     provider: String,
@@ -291,6 +340,8 @@ struct AiPrefs {
     include_workspace_tree: bool,
     #[serde(default = "default_true")]
     rules_enabled: bool,
+    #[serde(default)]
+    disabled_skills: Vec<String>,
 }
 
 fn prefs_path() -> Option<PathBuf> {
@@ -318,6 +369,7 @@ fn load_ai_prefs() -> AiPrefs {
         include_active_file: true,
         include_workspace_tree: false,
         rules_enabled: true,
+        disabled_skills: Vec::new(),
     }
 }
 
@@ -457,6 +509,8 @@ pub(crate) struct AgentChatState {
     pub search_query: String,
     pub hovered_model: Option<usize>,
     pub hovered_file_path: Option<String>,
+    pub hovered_tooltip: Option<String>,
+    pub usage_entries: Vec<UsageEntry>,
     pub model_tiers: Vec<usize>,
     pub conversations: Vec<Conversation>,
     pub active_conv: usize,
@@ -483,6 +537,7 @@ pub(crate) struct AgentChatState {
     pub include_active_file: bool,
     pub include_workspace_tree: bool,
     pub rules_enabled: bool,
+    pub disabled_skills: Vec<String>,
     #[allow(dead_code)]
     pub show_all_messages: bool,
     pub quoted_text: Option<String>,
@@ -545,6 +600,7 @@ impl AgentChatState {
             include_active_file: self.include_active_file,
             include_workspace_tree: self.include_workspace_tree,
             rules_enabled: self.rules_enabled,
+            disabled_skills: self.disabled_skills.clone(),
         });
     }
     pub(super) fn new(cx: &mut Context<Workbench>) -> Self {
@@ -595,6 +651,8 @@ impl AgentChatState {
             search_query: String::new(),
             hovered_model: None,
             hovered_file_path: None,
+            hovered_tooltip: None,
+            usage_entries: load_usage(),
             model_tiers: tiers,
             conversations: load_conversations(),
             active_conv: 0,
@@ -621,6 +679,7 @@ impl AgentChatState {
             include_active_file: prefs.include_active_file,
             include_workspace_tree: prefs.include_workspace_tree,
             rules_enabled: prefs.rules_enabled,
+            disabled_skills: prefs.disabled_skills,
             show_all_messages: false,
             quoted_text: None,
             prompt_history: Vec::new(),
@@ -1095,6 +1154,114 @@ fn fetch_gemini_models(configs: &HashMap<String, ProviderConfig>) -> Result<Vec<
     }
     entries.push(ModelEntry { id: "orchestrator".into(), name: "Orchestrator".into(), brand: "none", provider: "gemini", enabled: true, is_new: true, context_limit: 1_048_576 });
     Ok(entries)
+}
+
+fn discover_skills() -> Vec<(String, String, PathBuf)> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from) else {
+        return out;
+    };
+    let roots = [
+        home.join(".rscode").join("skills"),
+        home.join(".gemini").join("config").join("skills"),
+        home.join(".agents").join("skills"),
+    ];
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(&root) else { continue };
+        for entry in entries.filter_map(|e| e.ok()) {
+            let dir = entry.path();
+            let skill_md = dir.join("SKILL.md");
+            if !skill_md.is_file() {
+                continue;
+            }
+            let slug = dir.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+            if slug.is_empty() || !seen.insert(slug.clone()) {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&skill_md).unwrap_or_default();
+            let desc = raw
+                .lines()
+                .find_map(|l| l.trim().strip_prefix("description:").map(|s| s.trim().trim_matches('"').to_string()))
+                .or_else(|| raw.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("---")).map(String::from))
+                .unwrap_or_else(|| "Custom skill".into());
+            let short_desc: String = desc.chars().take(120).collect();
+            out.push((slug, short_desc, skill_md));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn call_openai_compat_stream(
+    provider: &str,
+    model_id: &str,
+    prompt: &str,
+    configs: &HashMap<String, ProviderConfig>,
+    cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    progress: &std::sync::Arc<std::sync::Mutex<LiveAgentProgress>>,
+) -> Result<String, String> {
+    let (env_key, default_url, require_key) = match provider {
+        "openai" => ("OPENAI_API_KEY", "https://api.openai.com/v1", true),
+        "deepseek" => ("DEEPSEEK_API_KEY", "https://api.deepseek.com/v1", true),
+        "openrouter" => ("OPENROUTER_API_KEY", "https://openrouter.ai/api/v1", true),
+        "groq" => ("GROQ_API_KEY", "https://api.groq.com/openai/v1", true),
+        "xai" => ("XAI_API_KEY", "https://api.x.ai/v1", true),
+        "ollama" => ("OLLAMA_API_KEY", "http://localhost:11434/v1", false),
+        "custom" => ("CUSTOM_API_KEY", "http://localhost:8000/v1", false),
+        _ => return call_provider_generate(provider, model_id, prompt, configs),
+    };
+    let key = resolve_key(provider, env_key, configs);
+    if require_key && key.is_empty() {
+        return Err(format!("Configure {env_key} in Agent Settings"));
+    }
+    let base = resolve_url(provider, default_url, configs);
+    let url = format!("{}/chat/completions", base.trim_end_matches('/'));
+    let body = json!({
+        "model": model_id,
+        "stream": true,
+        "messages": [{ "role": "user", "content": prompt }],
+    })
+    .to_string();
+    let mut cmd = hidden_cmd("curl");
+    cmd.args(["-sS", "-N", "--max-time", "120", "-H", "Content-Type: application/json"]);
+    if !key.is_empty() {
+        cmd.args(["-H", &format!("Authorization: Bearer {key}")]);
+    }
+    cmd.args(["-d", &body, &url]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| format!("curl spawn error: {e}"))?;
+    let mut full = String::new();
+    if let Some(stdout) = child.stdout.take() {
+        use std::io::BufRead;
+        let reader = std::io::BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = child.kill();
+                return Err("Cancelled by user.".into());
+            }
+            let Some(data) = line.strip_prefix("data: ") else { continue };
+            let trimmed = data.trim();
+            if trimmed == "[DONE]" {
+                break;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+                && let Some(delta) = val.pointer("/choices/0/delta/content").and_then(|v| v.as_str())
+            {
+                full.push_str(delta);
+                if !full.trim_start().starts_with('<')
+                    && let Ok(mut pg) = progress.lock()
+                {
+                    pg.streaming_text = full.clone();
+                }
+            }
+        }
+    }
+    let _ = child.wait();
+    if full.is_empty() {
+        call_provider_generate(provider, model_id, prompt, configs)
+    } else {
+        Ok(full)
+    }
 }
 
 fn call_provider_generate(provider: &str, model_id: &str, prompt: &str, configs: &HashMap<String, ProviderConfig>) -> Result<String, String> {
@@ -1763,6 +1930,7 @@ fn run_agent_loop(
         "You are an AI coding assistant running locally on the user's PC.\n\
          User home: {home}\n\
          Working directory: {cwd}\n\
+         Agent skills directory: {home}\\.rscode\\skills\\<slug>\\SKILL.md (install skills from URLs/repos here, or read/edit/delete them).\n\
          You DO have direct access to the user's local filesystem and shell via these simple tags:\n\
          - List a folder: <list_dir>C:\\Users\\...</list_dir>\n\
          - Read a file: <read_file>C:\\path\\to\\file</read_file>\n\
@@ -1786,7 +1954,12 @@ fn run_agent_loop(
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return (Err("Cancelled".into()), tool_steps, plan_steps, file_changes);
         }
-        match call_provider_generate(provider, model_id, &transcript, configs) {
+        let reply_res = if provider == "gemini" || provider == "anthropic" {
+            call_provider_generate(provider, model_id, &transcript, configs)
+        } else {
+            call_openai_compat_stream(provider, model_id, &transcript, configs, cancel, progress)
+        };
+        match reply_res {
             Ok(reply) => {
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     return (Err("Cancelled".into()), tool_steps, plan_steps, file_changes);
@@ -2099,6 +2272,19 @@ impl Workbench {
         {
             history_ctx.push_str(&format!("Custom user rules:\n{}\n\n", rules.trim()));
         }
+        let enabled_skills: Vec<(String, PathBuf)> = discover_skills()
+            .into_iter()
+            .filter(|(slug, _, _)| !self.agent_chat.disabled_skills.iter().any(|d| d == slug))
+            .take(15)
+            .map(|(slug, _, path)| (slug, path))
+            .collect();
+        if !enabled_skills.is_empty() {
+            history_ctx.push_str("Enabled skills (read SKILL.md when relevant):\n");
+            for (slug, path) in enabled_skills {
+                history_ctx.push_str(&format!("- {slug}: {}\n", path.display()));
+            }
+            history_ctx.push('\n');
+        }
         if self.agent_chat.include_active_file
             && let Some(active_path) = self.editors.active().map(|e| e.document().path.clone())
         {
@@ -2183,7 +2369,7 @@ impl Workbench {
         let progress_tick = progress.clone();
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
                 let keep_going = this
                     .update(cx, |wb, cx| {
                         if !wb.agent_chat.sending || wb.agent_chat.request_gen != req_gen {
@@ -2332,6 +2518,15 @@ impl Workbench {
                 if wb.agent_chat.notify_on_complete {
                     wb.agent_chat.scroll_handle.scroll_to_bottom();
                 }
+                let out_tok = (wb.agent_chat.conversations.get(conv_idx).and_then(|c| c.messages.last()).map(|m| m.text.len()).unwrap_or(0) / 4) as u64;
+                wb.agent_chat.usage_entries.push(UsageEntry {
+                    provider: provider_name.to_string(),
+                    model: wb.agent_chat.saved_model_id.clone(),
+                    input_tokens: 0,
+                    output_tokens: out_tok,
+                    ts: now_unix_secs(),
+                });
+                save_usage(&wb.agent_chat.usage_entries);
                 if wb.agent_chat.auto_compact {
                     let ctx_limit = wb.agent_chat.models.get(wb.agent_chat.model_index).map(|m| m.context_limit as usize).unwrap_or(0);
                     if ctx_limit > 0 {
@@ -3376,16 +3571,214 @@ impl Workbench {
                 );
                 pane.into_any_element()
             }
+            6 => {
+                let active_prov = self.agent_chat.selected_provider.unwrap_or("");
+                let (h5, d1, d7, d30) = usage_summary(&self.agent_chat.usage_entries, active_prov);
+                let stat_card = |label: &'static str, val: u64| {
+                    div()
+                        .flex_1()
+                        .p_3()
+                        .rounded(px(8.))
+                        .bg(bg_elevated)
+                        .border_1()
+                        .border_color(border)
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_size(px(11.)).text_color(fg_muted).child(label))
+                        .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(fg_primary).child(format_tokens(val as u32)))
+                };
+                div()
+                    .id("settings-usage-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(fg_primary).child("Token Usage & Windows"))
+                    .child(div().text_size(px(12.)).text_color(fg_muted).child(format!(
+                        "Estimated local usage for {}. Stored in ~/.rscode/usage.json.",
+                        if active_prov.is_empty() { "all providers" } else { active_prov }
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2p5()
+                            .child(stat_card("5h Window", h5))
+                            .child(stat_card("Today (24h)", d1))
+                            .child(stat_card("Weekly (7d)", d7))
+                            .child(stat_card("Monthly (30d)", d30)),
+                    )
+                    .child(
+                        div()
+                            .id("settings-usage-reset")
+                            .self_start()
+                            .px_3()
+                            .py_1p5()
+                            .rounded(px(6.))
+                            .bg(rgba(0xf8514918))
+                            .border_1()
+                            .border_color(rgba(0xf8514944))
+                            .text_size(px(11.5))
+                            .text_color(rgba(0xf85149ff))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba(0xf8514933)))
+                            .on_click(cx.listener(|wb, _, _, cx| {
+                                wb.agent_chat.usage_entries.clear();
+                                save_usage(&wb.agent_chat.usage_entries);
+                                cx.notify();
+                            }))
+                            .child("Reset Usage"),
+                    )
+                    .into_any_element()
+            }
+            7 => {
+                let skills = discover_skills();
+                let mut pane = div()
+                    .id("settings-skills-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(fg_primary).child("Agent Skills"))
+                                    .child(div().px_1p5().py(px(1.)).rounded(px(8.)).bg(rgba(0xffffff12)).text_size(px(10.5)).text_color(fg_muted).child(format!("{}", skills.len()))),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-new-skill")
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded(px(6.))
+                                    .bg(btn_bg)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(btn_fg)
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.9))
+                                    .on_click(cx.listener(|wb, _, window, cx| {
+                                        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+                                            let p = PathBuf::from(home).join(".rscode").join("skills").join("custom-skill").join("SKILL.md");
+                                            if !p.exists() {
+                                                if let Some(parent) = p.parent() {
+                                                    let _ = std::fs::create_dir_all(parent);
+                                                }
+                                                let _ = std::fs::write(&p, "---\nname: custom-skill\ndescription: Describe when the agent should use this skill.\n---\n\n# Instructions\n");
+                                            }
+                                            let url = format!("file:///{}", p.display().to_string().replace('\\', "/"));
+                                            wb.open_agent_chat_link(&url, window, cx);
+                                            wb.agent_chat.account_open = false;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("New Skill"),
+                            ),
+                    )
+                    .child(div().text_size(px(12.)).text_color(fg_muted).child("Skills discovered from ~/.rscode/skills, ~/.gemini/config/skills, and ~/.agents/skills."));
+                for (si, (slug, desc, path)) in skills.into_iter().enumerate() {
+                    let enabled = !self.agent_chat.disabled_skills.iter().any(|d| d == &slug);
+                    let slug_toggle = slug.clone();
+                    let path_url = format!("file:///{}", path.display().to_string().replace('\\', "/"));
+                    pane = pane.child(
+                        div()
+                            .rounded(px(10.))
+                            .bg(bg_elevated)
+                            .border_1()
+                            .border_color(border)
+                            .p_3()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .min_w_0()
+                                    .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(fg_primary).child(slug))
+                                    .child(div().text_size(px(11.)).text_color(fg_muted).child(desc)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .id(("skill-open", si))
+                                            .px_2()
+                                            .py_1()
+                                            .rounded(px(6.))
+                                            .bg(rgba(0xffffff0f))
+                                            .border_1()
+                                            .border_color(border)
+                                            .text_size(px(11.))
+                                            .text_color(fg_primary)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(bg_hover))
+                                            .on_click(cx.listener(move |wb, _, window, cx| {
+                                                wb.open_agent_chat_link(&path_url, window, cx);
+                                                wb.agent_chat.account_open = false;
+                                                cx.notify();
+                                            }))
+                                            .child("Open"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("skill-toggle", si))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded(px(6.))
+                                            .bg(if enabled { btn_bg } else { rgba(0xffffff12) })
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if enabled { btn_fg } else { fg_muted })
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.9))
+                                            .on_click(cx.listener(move |wb, _, _, cx| {
+                                                if let Some(pos) = wb.agent_chat.disabled_skills.iter().position(|d| d == &slug_toggle) {
+                                                    wb.agent_chat.disabled_skills.remove(pos);
+                                                } else {
+                                                    wb.agent_chat.disabled_skills.push(slug_toggle.clone());
+                                                }
+                                                wb.agent_chat.persist_prefs();
+                                                cx.notify();
+                                            }))
+                                            .child(if enabled { "ON" } else { "OFF" }),
+                                    ),
+                            ),
+                    );
+                }
+                pane.into_any_element()
+            }
             _ => body.into_any_element(),
         };
 
-        let nav_items: [(u8, &str, &str); 6] = [
+        let nav_items: [(u8, &str, &str); 8] = [
             (0, "plug", "Providers"),
             (1, "shield", "Auto-Approve"),
             (2, "bell", "Notifications"),
             (3, "layers", "Context"),
             (4, "book", "Rules"),
             (5, "extensions", "MCP"),
+            (6, "graph", "Usage"),
+            (7, "sparkle", "Skills"),
         ];
         let mut sidebar = div()
             .w(px(176.))
@@ -3799,6 +4192,10 @@ impl Workbench {
                                 wb.agent_chat.context_menu_open = false;
                                 cx.notify();
                             }))
+                            .on_hover(cx.listener(|wb, hovered: &bool, _, cx| {
+                                wb.agent_chat.hovered_tooltip = hovered.then(|| "Conversation options".into());
+                                cx.notify();
+                            }))
                             .child(self.icon("ellipsis", 14., 14., fg_muted)),
                     )
                     .child(
@@ -3813,6 +4210,10 @@ impl Workbench {
                                 wb.agent_chat.account_open = !wb.agent_chat.account_open;
                                 cx.notify();
                             }))
+                            .on_hover(cx.listener(|wb, hovered: &bool, _, cx| {
+                                wb.agent_chat.hovered_tooltip = hovered.then(|| "Agent Settings".into());
+                                cx.notify();
+                            }))
                             .child(self.icon("settings-gear", 14., 14., if has_key { rgba(0x4ec970ff) } else { fg_muted })),
                     )
                     .child(
@@ -3822,6 +4223,10 @@ impl Workbench {
                             .rounded(px(6.))
                             .cursor_pointer()
                             .hover(move |s| s.bg(bg_hover))
+                            .on_hover(cx.listener(|wb, hovered: &bool, _, cx| {
+                                wb.agent_chat.hovered_tooltip = hovered.then(|| "New conversation".into());
+                                cx.notify();
+                            }))
                             .on_click(cx.listener(|wb, _, _, cx| {
                                 wb.agent_chat.conversations.insert(
                                     0,
@@ -5424,7 +5829,7 @@ impl Workbench {
                 .absolute()
                 .left(px(12.))
                 .right(px(12.))
-                .bottom(px(94.))
+                .bottom(px(50.))
                 .max_h(px(340.))
                 .overflow_y_scroll()
                 .rounded(px(10.))
@@ -5545,7 +5950,7 @@ impl Workbench {
                 .id("gemini-mode-menu")
                 .absolute()
                 .right(px(12.))
-                .bottom(px(94.))
+                .bottom(px(50.))
                 .w(px(290.))
                 .rounded(px(10.))
                 .bg(bg_surface)
@@ -5593,7 +5998,7 @@ impl Workbench {
                 .id("gemini-context-menu")
                 .absolute()
                 .left(px(12.))
-                .bottom(px(94.))
+                .bottom(px(50.))
                 .w(px(230.))
                 .rounded(px(10.))
                 .bg(bg_surface)
@@ -5668,7 +6073,7 @@ impl Workbench {
                 .absolute()
                 .left(px(12.))
                 .right(px(12.))
-                .bottom(px(94.))
+                .bottom(px(50.))
                 .max_h(px(260.))
                 .overflow_y_scroll()
                 .rounded(px(10.))
@@ -5738,7 +6143,7 @@ impl Workbench {
                 .id("gemini-effort-menu")
                 .absolute()
                 .left(px(140.))
-                .bottom(px(94.))
+                .bottom(px(50.))
                 .w(px(160.))
                 .py_1()
                 .rounded(px(10.))
@@ -6174,6 +6579,22 @@ impl Workbench {
             .children(effort_dropdown)
             .children(slash_popup)
             .children(file_tooltip)
+            .children(self.agent_chat.hovered_tooltip.clone().map(|tip| {
+                div()
+                    .id("gemini-ui-tooltip")
+                    .absolute()
+                    .right(px(12.))
+                    .top(px(42.))
+                    .px_2()
+                    .py_1()
+                    .rounded(px(6.))
+                    .bg(bg_surface)
+                    .border_1()
+                    .border_color(border)
+                    .text_size(px(11.))
+                    .text_color(fg_primary)
+                    .child(tip)
+            }))
             .children(mode_dropdown)
     }
 }
