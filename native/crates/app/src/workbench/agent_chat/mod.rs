@@ -3,10 +3,12 @@
 //! Markdown fenced code blocks with Copy, conversation persistence, pin/delete/rename,
 //! slash commands, inline !shell execution, and native GPUI file/folder pickers.
 
+mod actions;
 mod format;
 mod http;
+mod panel_ui;
+mod settings_ui;
 mod tools;
-mod ui;
 use format::*;
 use http::*;
 use tools::*;
@@ -263,6 +265,71 @@ fn save_provider_configs(map: &HashMap<String, ProviderConfig>) {
             let _ = std::fs::write(path, json);
         }
     }
+    invalidate_provider_configs_cache();
+}
+
+thread_local! {
+    static PROVIDER_CONFIGS_CACHE: std::cell::RefCell<Option<(std::time::Instant, HashMap<String, ProviderConfig>)>> =
+        const { std::cell::RefCell::new(None) };
+    static SKILLS_CACHE: std::cell::RefCell<Option<(std::time::Instant, Vec<(String, String, PathBuf)>)>> =
+        const { std::cell::RefCell::new(None) };
+    static TEXT_FILE_CACHE: std::cell::RefCell<HashMap<PathBuf, (std::time::Instant, Option<String>)>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn invalidate_provider_configs_cache() {
+    PROVIDER_CONFIGS_CACHE.with(|c| *c.borrow_mut() = None);
+}
+
+fn cached_provider_configs() -> HashMap<String, ProviderConfig> {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(2);
+    if let Some(hit) = PROVIDER_CONFIGS_CACHE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .filter(|(t, _)| t.elapsed() < TTL)
+            .map(|(_, v)| v.clone())
+    }) {
+        return hit;
+    }
+    let fresh = load_provider_configs();
+    PROVIDER_CONFIGS_CACHE.with(|c| *c.borrow_mut() = Some((std::time::Instant::now(), fresh.clone())));
+    fresh
+}
+
+fn cached_skills() -> Vec<(String, String, PathBuf)> {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(2);
+    if let Some(hit) = SKILLS_CACHE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .filter(|(t, _)| t.elapsed() < TTL)
+            .map(|(_, v)| v.clone())
+    }) {
+        return hit;
+    }
+    let fresh = discover_skills();
+    SKILLS_CACHE.with(|c| *c.borrow_mut() = Some((std::time::Instant::now(), fresh.clone())));
+    fresh
+}
+
+fn cached_text_file(path: &std::path::Path) -> Option<String> {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(2);
+    if let Some(hit) = TEXT_FILE_CACHE.with(|c| {
+        c.borrow()
+            .get(path)
+            .filter(|(t, _)| t.elapsed() < TTL)
+            .map(|(_, v)| v.clone())
+    }) {
+        return hit;
+    }
+    let fresh = std::fs::read_to_string(path).ok();
+    TEXT_FILE_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() > 64 {
+            map.clear();
+        }
+        map.insert(path.to_path_buf(), (std::time::Instant::now(), fresh.clone()));
+    });
+    fresh
 }
 
 fn resolve_key(id: &str, env_key: &str, configs: &HashMap<String, ProviderConfig>) -> String {
@@ -340,21 +407,6 @@ fn usage_summary(entries: &[UsageEntry], provider: &str) -> (u64, u64, u64, u64)
         if age <= 30 * 86400 { d30 += total; }
     }
     (h5, d1, d7, d30)
-}
-
-#[derive(Clone, Copy)]
-enum UsageWindow {
-    H5,
-    D7,
-    D30,
-}
-
-fn provider_usage_windows(provider: &str) -> &'static [UsageWindow] {
-    match provider {
-        "anthropic" | "gemini" => &[UsageWindow::H5, UsageWindow::D7],
-        "deepseek" | "openrouter" | "xai" | "groq" | "ollama" => &[UsageWindow::D7, UsageWindow::D30],
-        _ => &[UsageWindow::H5, UsageWindow::D7, UsageWindow::D30],
-    }
 }
 
 fn is_provider_configured(provider: &str, configs: &HashMap<String, ProviderConfig>) -> bool {
