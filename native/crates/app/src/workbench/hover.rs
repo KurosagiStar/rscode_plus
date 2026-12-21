@@ -1087,7 +1087,7 @@ pub(super) fn link_spans(blocks: &mut [Block]) -> Vec<Vec<&mut Span>> {
             }
             Block::List { items, .. } => items.iter_mut().for_each(|item| links.extend(link_spans(item))),
             Block::Quote(blocks) => links.extend(link_spans(blocks)),
-            Block::Code { .. } | Block::Rule => {}
+            Block::Code { .. } | Block::Rule | Block::Table { .. } => {}
         }
     }
     links

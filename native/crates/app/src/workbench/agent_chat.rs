@@ -17,6 +17,26 @@ fn hidden_cmd(program: &str) -> Command {
     cmd
 }
 
+fn http_agent(timeout_secs: u64) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .build()
+}
+
+fn ureq_err_to_string(err: ureq::Error) -> String {
+    match err {
+        ureq::Error::Status(code, resp) => {
+            let body = resp.into_string().unwrap_or_default();
+            if body.is_empty() {
+                format!("HTTP {code}")
+            } else {
+                body
+            }
+        }
+        ureq::Error::Transport(t) => format!("HTTP error: {t}"),
+    }
+}
+
 const COL_DIR: u32 = 0xE2C08DFF;
 const COL_FILE: u32 = 0x6C8AE4FF;
 const COL_TEXT: u32 = 0xE4E4E7FF;
@@ -50,20 +70,20 @@ const MODES: [(&str, &str); 3] = [
 const TIERS: [&str; 4] = ["Low", "Medium", "High", "Extra High"];
 
 const SLASH_COMMANDS: [(&str, &str); 14] = [
-    ("/plan", "Explora el repo y escribe un plan revisable antes de editar"),
+    ("/plan", "Explore the repo and write a reviewable plan before editing"),
     ("/goal", "Work autonomously until the task is complete"),
     ("/grill-me", "Quick interview to align on design decisions"),
     ("/boost", "Deep analysis with multiple perspectives"),
-    ("/schedule", "Programa una tarea o recordatorio"),
+    ("/schedule", "Schedule a recurring task or reminder"),
     ("/swarm", "Coordinate multiple agents in parallel"),
     ("/teamwork", "Autonomous team for large projects"),
     ("/btw", "Quick background question"),
-    ("/help", "Muestra commands, prefijos y atajos"),
-    ("/plugin", "Abre el gestor de extensiones/plugins"),
-    ("/plugins", "Alias de /plugin"),
+    ("/help", "Show commands, prefixes, and shortcuts"),
+    ("/plugin", "Open the extensions and plugins manager"),
+    ("/plugins", "Alias for /plugin"),
     ("/rename ", "Rename the current conversation"),
-    ("/resume", "Abre el history de conversaciones"),
-    ("/keybindings", "Abre el editor de atajos de teclado"),
+    ("/resume", "Open conversation history"),
+    ("/keybindings", "Open the keyboard shortcuts editor"),
 ];
 
 #[derive(Clone)]
@@ -314,6 +334,162 @@ fn usage_summary(entries: &[UsageEntry], provider: &str) -> (u64, u64, u64, u64)
     (h5, d1, d7, d30)
 }
 
+#[derive(Clone, Copy)]
+enum UsageWindow {
+    H5,
+    D7,
+    D30,
+}
+
+fn provider_usage_windows(provider: &str) -> &'static [UsageWindow] {
+    match provider {
+        "anthropic" | "gemini" => &[UsageWindow::H5, UsageWindow::D7],
+        "deepseek" | "openrouter" | "xai" | "groq" | "ollama" => &[UsageWindow::D7, UsageWindow::D30],
+        _ => &[UsageWindow::H5, UsageWindow::D7, UsageWindow::D30],
+    }
+}
+
+fn is_provider_configured(provider: &str, configs: &HashMap<String, ProviderConfig>) -> bool {
+    match provider {
+        "ollama" => true,
+        "gemini" => !resolve_key("gemini", "GEMINI_API_KEY", configs).is_empty() || gemini_oauth_token().is_some(),
+        "anthropic" => !resolve_key("anthropic", "ANTHROPIC_API_KEY", configs).is_empty(),
+        "openai" => !resolve_key("openai", "OPENAI_API_KEY", configs).is_empty(),
+        "deepseek" => !resolve_key("deepseek", "DEEPSEEK_API_KEY", configs).is_empty(),
+        "openrouter" => !resolve_key("openrouter", "OPENROUTER_API_KEY", configs).is_empty(),
+        "groq" => !resolve_key("groq", "GROQ_API_KEY", configs).is_empty(),
+        "xai" => !resolve_key("xai", "XAI_API_KEY", configs).is_empty(),
+        _ => false,
+    }
+}
+
+fn provider_billing_url(provider: &str) -> Option<(&'static str, &'static str)> {
+    match provider {
+        "openai" => Some(("OpenAI Billing", "https://platform.openai.com/settings/organization/billing/overview")),
+        "anthropic" => Some(("Anthropic Console", "https://console.anthropic.com/settings/billing")),
+        "gemini" => Some(("Google AI Studio", "https://aistudio.google.com/usage")),
+        "groq" => Some(("Groq Console", "https://console.groq.com/settings/billing")),
+        "xai" => Some(("xAI Console", "https://console.x.ai")),
+        "deepseek" => Some(("DeepSeek Platform", "https://platform.deepseek.com/usage")),
+        "openrouter" => Some(("OpenRouter Credits", "https://openrouter.ai/credits")),
+        _ => None,
+    }
+}
+
+fn fetch_provider_balance(provider: &str, configs: &HashMap<String, ProviderConfig>) -> Result<String, String> {
+    match provider {
+        "deepseek" => {
+            let key = resolve_key("deepseek", "DEEPSEEK_API_KEY", configs);
+            if key.is_empty() {
+                return Err("No API key configured".into());
+            }
+            let text = http_agent(8)
+                .get("https://api.deepseek.com/user/balance")
+                .set("Authorization", &format!("Bearer {key}"))
+                .call()
+                .map_err(ureq_err_to_string)?
+                .into_string()
+                .map_err(|e| e.to_string())?;
+            let json: Value = serde_json::from_str(&text).map_err(|_| "Invalid response".to_string())?;
+            let info = json
+                .get("balance_infos")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .ok_or_else(|| "Balance info unavailable".to_string())?;
+            let total = info.get("total_balance").and_then(|v| v.as_str()).unwrap_or("0.00");
+            let currency = info.get("currency").and_then(|v| v.as_str()).unwrap_or("USD");
+            Ok(format!("{total} {currency}"))
+        }
+        "openrouter" => {
+            let key = resolve_key("openrouter", "OPENROUTER_API_KEY", configs);
+            if key.is_empty() {
+                return Err("No API key configured".into());
+            }
+            let text = http_agent(8)
+                .get("https://openrouter.ai/api/v1/credits")
+                .set("Authorization", &format!("Bearer {key}"))
+                .call()
+                .map_err(ureq_err_to_string)?
+                .into_string()
+                .map_err(|e| e.to_string())?;
+            let json: Value = serde_json::from_str(&text).map_err(|_| "Invalid response".to_string())?;
+            let data = json.get("data").ok_or_else(|| "Credits info unavailable".to_string())?;
+            let total = data.get("total_credits").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let used = data.get("total_usage").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let rem = (total - used).max(0.0);
+            Ok(format!("${rem:.2} left (${used:.2} / ${total:.2})"))
+        }
+        _ => Err("Unsupported provider".into()),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResolvedUsageMode {
+    Local,
+    LiveCredits,
+    ApiCredits,
+    QuotaLimits,
+}
+
+fn resolve_usage_mode(provider: &str, pref_mode: u8, configs: &HashMap<String, ProviderConfig>) -> ResolvedUsageMode {
+    if provider == "ollama" {
+        return ResolvedUsageMode::Local;
+    }
+    match pref_mode {
+        1 => ResolvedUsageMode::QuotaLimits,
+        2 => {
+            if provider == "deepseek" || provider == "openrouter" {
+                ResolvedUsageMode::LiveCredits
+            } else {
+                ResolvedUsageMode::ApiCredits
+            }
+        }
+        _ => {
+            let has_key = configs.get(provider).is_some_and(|c| !c.api_key.trim().is_empty());
+            match provider {
+                "deepseek" | "openrouter" => ResolvedUsageMode::LiveCredits,
+                "xai" | "groq" => ResolvedUsageMode::ApiCredits,
+                "openai" | "anthropic" if has_key => ResolvedUsageMode::ApiCredits,
+                "gemini" if has_key => ResolvedUsageMode::ApiCredits,
+                "gemini" => ResolvedUsageMode::QuotaLimits,
+                _ if has_key => ResolvedUsageMode::ApiCredits,
+                _ => ResolvedUsageMode::QuotaLimits,
+            }
+        }
+    }
+}
+
+fn default_budget() -> u32 {
+    20
+}
+
+fn estimate_cost_usd(entries: &[UsageEntry], provider: &str) -> (f64, f64, f64, f64) {
+    let now = now_unix_secs();
+    let (mut h5, mut d1, mut d7, mut d30) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for e in entries {
+        if !provider.is_empty() && e.provider != provider {
+            continue;
+        }
+        let (in_rate, out_rate) = match e.provider.as_str() {
+            "deepseek" => (0.27, 1.10),
+            "gemini" => (0.15, 0.60),
+            "anthropic" => (3.0, 15.0),
+            "openai" => (2.5, 10.0),
+            "openrouter" | "xai" => (2.0, 8.0),
+            "groq" => (0.10, 0.10),
+            "ollama" => (0.0, 0.0),
+            _ => (1.0, 4.0),
+        };
+        let cost = (e.input_tokens as f64 * in_rate + e.output_tokens as f64 * out_rate) / 1_000_000.0;
+        let age = now.saturating_sub(e.ts);
+        if age <= 5 * 3600 { h5 += cost; }
+        if age <= 86400 { d1 += cost; }
+        if age <= 7 * 86400 { d7 += cost; }
+        if age <= 30 * 86400 { d30 += cost; }
+    }
+    (h5, d1, d7, d30)
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct AiPrefs {
     #[serde(default)]
@@ -342,6 +518,10 @@ struct AiPrefs {
     rules_enabled: bool,
     #[serde(default)]
     disabled_skills: Vec<String>,
+    #[serde(default)]
+    usage_billing_mode: u8,
+    #[serde(default = "default_budget")]
+    usage_monthly_budget_usd: u32,
 }
 
 fn prefs_path() -> Option<PathBuf> {
@@ -370,6 +550,8 @@ fn load_ai_prefs() -> AiPrefs {
         include_workspace_tree: false,
         rules_enabled: true,
         disabled_skills: Vec::new(),
+        usage_billing_mode: 0,
+        usage_monthly_budget_usd: default_budget(),
     }
 }
 
@@ -508,17 +690,17 @@ pub(crate) struct AgentChatState {
     pub provider_url_focus: FocusHandle,
     pub search_query: String,
     pub hovered_model: Option<usize>,
-    pub hovered_file_path: Option<String>,
-    pub hovered_tooltip: Option<String>,
     pub usage_entries: Vec<UsageEntry>,
     pub model_tiers: Vec<usize>,
     pub conversations: Vec<Conversation>,
     pub active_conv: usize,
     pub draft: String,
     pub attachments: Vec<PathBuf>,
+    pub dropped_paths: HashMap<String, PathBuf>,
     pub sending: bool,
     pub activity_status: Option<String>,
     pub activity_steps: Vec<String>,
+    pub activity_steps_open: bool,
     pub plan_steps: Vec<(String, u8)>,
     pub queued_messages: Vec<String>,
     pub queue_collapsed: bool,
@@ -538,6 +720,12 @@ pub(crate) struct AgentChatState {
     pub include_workspace_tree: bool,
     pub rules_enabled: bool,
     pub disabled_skills: Vec<String>,
+    pub usage_billing_mode: u8,
+    pub usage_monthly_budget_usd: u32,
+    pub live_balance: Option<String>,
+    pub live_balance_loading: bool,
+    pub live_balance_ts: u64,
+    pub usage_view_provider: Option<String>,
     #[allow(dead_code)]
     pub show_all_messages: bool,
     pub quoted_text: Option<String>,
@@ -601,6 +789,8 @@ impl AgentChatState {
             include_workspace_tree: self.include_workspace_tree,
             rules_enabled: self.rules_enabled,
             disabled_skills: self.disabled_skills.clone(),
+            usage_billing_mode: self.usage_billing_mode,
+            usage_monthly_budget_usd: self.usage_monthly_budget_usd,
         });
     }
     pub(super) fn new(cx: &mut Context<Workbench>) -> Self {
@@ -650,17 +840,17 @@ impl AgentChatState {
             provider_url_focus: cx.focus_handle().tab_stop(true),
             search_query: String::new(),
             hovered_model: None,
-            hovered_file_path: None,
-            hovered_tooltip: None,
             usage_entries: load_usage(),
             model_tiers: tiers,
             conversations: load_conversations(),
             active_conv: 0,
             draft: String::new(),
             attachments: Vec::new(),
+            dropped_paths: HashMap::new(),
             sending: false,
             activity_status: None,
             activity_steps: Vec::new(),
+            activity_steps_open: true,
             plan_steps: Vec::new(),
             queued_messages: Vec::new(),
             queue_collapsed: false,
@@ -680,6 +870,12 @@ impl AgentChatState {
             include_workspace_tree: prefs.include_workspace_tree,
             rules_enabled: prefs.rules_enabled,
             disabled_skills: prefs.disabled_skills,
+            usage_billing_mode: prefs.usage_billing_mode,
+            usage_monthly_budget_usd: prefs.usage_monthly_budget_usd.max(1),
+            live_balance: None,
+            live_balance_loading: false,
+            live_balance_ts: 0,
+            usage_view_provider: None,
             show_all_messages: false,
             quoted_text: None,
             prompt_history: Vec::new(),
@@ -798,6 +994,10 @@ fn is_dir_like_path(token: &str) -> bool {
     if token.contains("://") {
         return false;
     }
+    let body = token.strip_prefix("~/").unwrap_or(token);
+    if body.chars().any(|c| matches!(c, '*' | '~' | '=' | ',' | ';' | '?' | '!' | '\'' | '"')) {
+        return false;
+    }
     let has_drive = token.len() >= 3
         && token.as_bytes()[0].is_ascii_alphabetic()
         && token.as_bytes()[1] == b':'
@@ -810,7 +1010,19 @@ fn is_dir_like_path(token: &str) -> bool {
         return false;
     }
     let segs = token.split(['/', '\\']).filter(|s| !s.is_empty()).count();
-    segs >= 2 && (token.ends_with('/') || token.ends_with('\\') || !is_known_file_ext(token))
+    if segs < 2 {
+        return false;
+    }
+    if token.contains('\\') {
+        return token.ends_with('\\') || !is_known_file_ext(token);
+    }
+    let looks_like_path = token.starts_with('/')
+        || token.starts_with("./")
+        || token.starts_with("../")
+        || token.starts_with("~/")
+        || token.ends_with('/')
+        || segs >= 3;
+    looks_like_path && (token.ends_with('/') || !is_known_file_ext(token))
 }
 
 fn codicon_for_file(name: &str) -> &'static str {
@@ -861,25 +1073,97 @@ fn codicon_for_file(name: &str) -> &'static str {
     }
 }
 
-fn linkify_agent_text(input: &str) -> String {
-    thread_local! {
-        static LINKIFY_CACHE: std::cell::RefCell<HashMap<String, String>> = std::cell::RefCell::new(HashMap::new());
+fn collect_conversation_file_paths(messages: &[ChatMessage]) -> (HashMap<String, String>, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut map: HashMap<String, String> = HashMap::new();
+    for msg in messages {
+        let mut rest = msg.text.as_str();
+        while let Some(pos) = rest.find("](file:///") {
+            let after = &rest[pos + 10..];
+            if let Some(end) = after.find(')') {
+                let decoded = after[..end].replace("%20", " ").replace('\\', "/");
+                if let Some(name) = decoded.rsplit('/').next() {
+                    if !name.is_empty() {
+                        map.insert(name.to_ascii_lowercase(), decoded);
+                    }
+                }
+                rest = &after[end + 1..];
+            } else {
+                break;
+            }
+        }
     }
-    if let Some(hit) = LINKIFY_CACHE.with(|c| c.borrow().get(input).cloned()) {
+    let mut keys: Vec<(&String, &String)> = map.iter().collect();
+    keys.sort_by(|a, b| a.0.cmp(b.0));
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for (k, v) in keys {
+        k.hash(&mut hasher);
+        v.hash(&mut hasher);
+    }
+    (map, hasher.finish())
+}
+
+fn resolve_agent_file_uri(raw: &str, known_files: &HashMap<String, String>) -> String {
+    let normalized = raw.replace('\\', "/");
+    let is_abs = normalized.starts_with('/')
+        || (normalized.len() >= 2 && normalized.as_bytes()[1] == b':');
+    let full = if is_abs {
+        normalized
+    } else {
+        let base = normalized
+            .rsplit('/')
+            .next()
+            .unwrap_or(&normalized)
+            .to_ascii_lowercase();
+        if let Some(known) = known_files.get(&base) {
+            known.clone()
+        } else {
+            let os_path = normalized.replace('/', "\\");
+            let candidates = [
+                std::env::current_dir().ok().map(|d| d.join(&os_path)),
+                std::env::current_dir().ok().map(|d| d.join("crates/app/src/workbench").join(&os_path)),
+                std::env::current_dir().ok().map(|d| d.join("target/debug").join(&os_path)),
+                std::env::current_dir().ok().map(|d| d.join("native/crates/app/src/workbench").join(&os_path)),
+                std::env::current_dir().ok().map(|d| d.join("native/target/debug").join(&os_path)),
+            ];
+            let mut found = None;
+            for cand in candidates.into_iter().flatten() {
+                if cand.exists() {
+                    found = Some(cand.to_string_lossy().replace('\\', "/"));
+                    break;
+                }
+            }
+            found.unwrap_or(normalized)
+        }
+    };
+    let encoded = full.replace(' ', "%20");
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    }
+}
+
+fn linkify_agent_text(input: &str, known_files: &HashMap<String, String>, known_hash: u64) -> String {
+    thread_local! {
+        static LINKIFY_CACHE: std::cell::RefCell<HashMap<(String, u64), String>> = std::cell::RefCell::new(HashMap::new());
+    }
+    let key = (input.to_string(), known_hash);
+    if let Some(hit) = LINKIFY_CACHE.with(|c| c.borrow().get(&key).cloned()) {
         return hit;
     }
-    let out = linkify_agent_text_uncached(input);
+    let out = linkify_agent_text_uncached(input, known_files);
     LINKIFY_CACHE.with(|c| {
         let mut map = c.borrow_mut();
         if map.len() > 512 {
             map.clear();
         }
-        map.insert(input.to_string(), out.clone());
+        map.insert(key, out.clone());
     });
     out
 }
 
-fn linkify_agent_text_uncached(input: &str) -> String {
+fn linkify_agent_text_uncached(input: &str, known_files: &HashMap<String, String>) -> String {
     let mut out = String::with_capacity(input.len() + 32);
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
@@ -903,14 +1187,9 @@ fn linkify_agent_text_uncached(input: &str) -> String {
                     && is_known_file_ext(trimmed)
                     && !is_dir_like_path(trimmed)
                 {
-                    let norm = trimmed.replace('\\', "/").replace(' ', "%20");
-                    let uri = if norm.starts_with('/') {
-                        format!("file://{norm}")
-                    } else {
-                        format!("file:///{norm}")
-                    };
+                    let uri = resolve_agent_file_uri(trimmed, known_files);
                     let display = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
-                    out.push_str(&format!("$({}) [{}]({})", codicon_for_file(display), display, uri));
+                    out.push_str(&format!("$(seti:{display}) [{display}]({uri})"));
                 } else {
                     for c in &chars[start..i] {
                         out.push(*c);
@@ -923,7 +1202,7 @@ fn linkify_agent_text_uncached(input: &str) -> String {
             }
             continue;
         }
-        // Skip existing markdown links [label](url)
+        // Preserve existing markdown links [label](url), resolving non-absolute file:/// targets
         if ch == '[' {
             let start = i;
             let mut j = i + 1;
@@ -932,7 +1211,14 @@ fn linkify_agent_text_uncached(input: &str) -> String {
                 let mut k = j + 2;
                 while k < chars.len() && chars[k] != ')' { k += 1; }
                 if k < chars.len() && chars[k] == ')' {
-                    for c in &chars[start..=k] { out.push(*c); }
+                    let label: String = chars[start + 1..j].iter().collect();
+                    let url: String = chars[j + 2..k].iter().collect();
+                    if let Some(rest) = url.strip_prefix("file:///") {
+                        let resolved_uri = resolve_agent_file_uri(rest, known_files);
+                        out.push_str(&format!("[{label}]({resolved_uri})"));
+                    } else {
+                        for c in &chars[start..=k] { out.push(*c); }
+                    }
                     i = k + 1;
                     continue;
                 }
@@ -956,14 +1242,9 @@ fn linkify_agent_text_uncached(input: &str) -> String {
         let core = raw.trim_end_matches(|c: char| matches!(c, '.' | ',' | ':' | ';' | '!' | '?'));
         let trail = &raw[core.len()..];
         if !core.is_empty() && !core.contains("://") && is_known_file_ext(core) {
-            let norm = core.replace('\\', "/").replace(' ', "%20");
-            let uri = if norm.starts_with('/') {
-                format!("file://{norm}")
-            } else {
-                format!("file:///{norm}")
-            };
+            let uri = resolve_agent_file_uri(core, known_files);
             let display = core.rsplit(['/', '\\']).next().unwrap_or(core);
-            out.push_str(&format!("$({}) [{}]({}){}", codicon_for_file(display), core, uri, trail));
+            out.push_str(&format!("$(seti:{display}) [{core}]({uri}){trail}"));
         } else if !core.is_empty() && is_dir_like_path(core) {
             out.push('`');
             out.push_str(core);
@@ -1025,17 +1306,13 @@ fn fetch_openai_compat_models(
     }
     let base_url = resolve_url(provider, default_url, configs);
     let url = format!("{base_url}/models");
-    let mut cmd = hidden_cmd("curl");
-    cmd.args(["-sS", "--max-time", "8"]);
+    let mut req = http_agent(8).get(&url);
     if !key.is_empty() {
-        cmd.args(["-H", &format!("Authorization: Bearer {key}")]);
+        req = req.set("Authorization", &format!("Bearer {key}"));
     }
-    cmd.arg(&url);
-    let Ok(out) = cmd.output() else { return Vec::new() };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    let Ok(json) = serde_json::from_slice::<Value>(&out.stdout) else { return Vec::new() };
+    let Ok(resp) = req.call() else { return Vec::new() };
+    let Ok(text) = resp.into_string() else { return Vec::new() };
+    let Ok(json) = serde_json::from_str::<Value>(&text) else { return Vec::new() };
     let mut list = Vec::new();
     if let Some(arr) = json.get("data").and_then(|d| d.as_array()) {
         for item in arr.iter().take(60) {
@@ -1073,13 +1350,16 @@ fn fetch_anthropic_models(configs: &HashMap<String, ProviderConfig>) -> Vec<Mode
     if key.is_empty() {
         return Vec::new();
     }
-    let Ok(out) = hidden_cmd("curl")
-        .args(["-sS", "--max-time", "8", "-H", &format!("x-api-key: {key}"), "-H", "anthropic-version: 2023-06-01", "https://api.anthropic.com/v1/models"])
-        .output()
+    let Ok(resp) = http_agent(8)
+        .get("https://api.anthropic.com/v1/models")
+        .set("x-api-key", &key)
+        .set("anthropic-version", "2023-06-01")
+        .call()
     else {
         return Vec::new();
     };
-    let Ok(json) = serde_json::from_slice::<Value>(&out.stdout) else { return Vec::new() };
+    let Ok(text) = resp.into_string() else { return Vec::new() };
+    let Ok(json) = serde_json::from_str::<Value>(&text) else { return Vec::new() };
     let mut list = Vec::new();
     if let Some(arr) = json.get("data").and_then(|d| d.as_array()) {
         for item in arr {
@@ -1097,14 +1377,37 @@ fn is_provider_disabled(id: &str, configs: &HashMap<String, ProviderConfig>) -> 
     configs.get(id).is_some_and(|c| c.disabled)
 }
 
+fn gemini_oauth_creds_path() -> Option<PathBuf> {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    Some(PathBuf::from(home).join(".gemini").join("oauth_creds.json"))
+}
+
+fn gemini_oauth_token() -> Option<String> {
+    let path = gemini_oauth_creds_path()?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let json: Value = serde_json::from_str(&raw).ok()?;
+    let tok = json.get("access_token")?.as_str()?.trim();
+    if tok.is_empty() { None } else { Some(tok.to_string()) }
+}
+
 fn fetch_gemini_models(configs: &HashMap<String, ProviderConfig>) -> Result<Vec<ModelEntry>, String> {
     let mut entries = Vec::new();
     let key = resolve_key("gemini", "GEMINI_API_KEY", configs);
-    if !key.is_empty() && !is_provider_disabled("gemini", configs) {
-        let url = format!("https://generativelanguage.googleapis.com/v1beta/models?key={key}");
-        if let Ok(out) = hidden_cmd("curl").args(["-sS", "--max-time", "10", &url]).output()
-            && out.status.success()
-            && let Ok(json) = serde_json::from_slice::<Value>(&out.stdout)
+    let oauth = if key.is_empty() { gemini_oauth_token() } else { None };
+    if (!key.is_empty() || oauth.is_some()) && !is_provider_disabled("gemini", configs) {
+        let resp = if !key.is_empty() {
+            let url = format!("https://generativelanguage.googleapis.com/v1beta/models?key={key}");
+            http_agent(10).get(&url).call()
+        } else {
+            let tok = oauth.unwrap_or_default();
+            http_agent(10)
+                .get("https://generativelanguage.googleapis.com/v1beta/models")
+                .set("Authorization", &format!("Bearer {tok}"))
+                .call()
+        };
+        if let Ok(resp) = resp
+            && let Ok(text) = resp.into_string()
+            && let Ok(json) = serde_json::from_str::<Value>(&text)
             && let Some(arr) = json.get("models").and_then(|m| m.as_array())
         {
             for item in arr {
@@ -1223,20 +1526,19 @@ fn call_openai_compat_stream(
         "messages": [{ "role": "user", "content": prompt }],
     })
     .to_string();
-    let mut cmd = hidden_cmd("curl");
-    cmd.args(["-sS", "-N", "--max-time", "120", "-H", "Content-Type: application/json"]);
+    let mut req = http_agent(120)
+        .post(&url)
+        .set("Content-Type", "application/json");
     if !key.is_empty() {
-        cmd.args(["-H", &format!("Authorization: Bearer {key}")]);
+        req = req.set("Authorization", &format!("Bearer {key}"));
     }
-    cmd.args(["-d", &body, &url]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
-    let mut child = cmd.spawn().map_err(|e| format!("curl spawn error: {e}"))?;
+    let resp = req.send_string(&body).map_err(ureq_err_to_string)?;
     let mut full = String::new();
-    if let Some(stdout) = child.stdout.take() {
+    {
         use std::io::BufRead;
-        let reader = std::io::BufReader::new(stdout);
+        let reader = std::io::BufReader::new(resp.into_reader());
         for line in reader.lines().map_while(Result::ok) {
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                let _ = child.kill();
                 return Err("Cancelled by user.".into());
             }
             let Some(data) = line.strip_prefix("data: ") else { continue };
@@ -1256,7 +1558,6 @@ fn call_openai_compat_stream(
             }
         }
     }
-    let _ = child.wait();
     if full.is_empty() {
         call_provider_generate(provider, model_id, prompt, configs)
     } else {
@@ -1271,14 +1572,19 @@ fn call_provider_generate(provider: &str, model_id: &str, prompt: &str, configs:
     if provider == "anthropic" {
         let key = resolve_key("anthropic", "ANTHROPIC_API_KEY", configs);
         if key.is_empty() {
-            return Err("Define ANTHROPIC_API_KEY en Account o variable de entorno".to_string());
+            return Err("Configure ANTHROPIC_API_KEY in Agent Settings or environment".to_string());
         }
         let body = json!({ "model": model_id, "max_tokens": 2048, "messages": [{ "role": "user", "content": prompt }] }).to_string();
-        let out = hidden_cmd("curl")
-            .args(["-sS", "--max-time", "45", "-H", &format!("x-api-key: {key}"), "-H", "anthropic-version: 2023-06-01", "-H", "Content-Type: application/json", "-d", &body, "https://api.anthropic.com/v1/messages"])
-            .output()
-            .map_err(|e| format!("curl error: {e}"))?;
-        let json: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("Invalid JSON: {e}"))?;
+        let text = http_agent(45)
+            .post("https://api.anthropic.com/v1/messages")
+            .set("x-api-key", &key)
+            .set("anthropic-version", "2023-06-01")
+            .set("Content-Type", "application/json")
+            .send_string(&body)
+            .map_err(ureq_err_to_string)?
+            .into_string()
+            .map_err(|e| format!("read error: {e}"))?;
+        let json: Value = serde_json::from_str(&text).map_err(|e| format!("Invalid JSON: {e}"))?;
         return json.pointer("/content/0/text").and_then(|v| v.as_str()).map(|s| s.to_string()).ok_or_else(|| json.to_string());
     }
     let (env_key, default_url, require_key) = match provider {
@@ -1297,13 +1603,18 @@ fn call_provider_generate(provider: &str, model_id: &str, prompt: &str, configs:
     let base_url = resolve_url(provider, default_url, configs);
     let url = format!("{base_url}/chat/completions");
     let body = json!({ "model": model_id, "messages": [{ "role": "user", "content": prompt }] }).to_string();
-    let mut cmd = hidden_cmd("curl");
-    cmd.args(["-sS", "--max-time", "45", "-H", "Content-Type: application/json"]);
+    let mut req = http_agent(45)
+        .post(&url)
+        .set("Content-Type", "application/json");
     if !key.is_empty() {
-        cmd.args(["-H", &format!("Authorization: Bearer {key}")]);
+        req = req.set("Authorization", &format!("Bearer {key}"));
     }
-    let out = cmd.args(["-d", &body, &url]).output().map_err(|e| format!("curl error: {e}"))?;
-    let json: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("Invalid JSON: {e}"))?;
+    let text = req
+        .send_string(&body)
+        .map_err(ureq_err_to_string)?
+        .into_string()
+        .map_err(|e| format!("read error: {e}"))?;
+    let json: Value = serde_json::from_str(&text).map_err(|e| format!("Invalid JSON: {e}"))?;
     json.pointer("/choices/0/message/content")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
@@ -1312,19 +1623,29 @@ fn call_provider_generate(provider: &str, model_id: &str, prompt: &str, configs:
 
 fn call_gemini_generate(model_id: &str, prompt: &str, configs: &HashMap<String, ProviderConfig>) -> Result<String, String> {
     let key = resolve_key("gemini", "GEMINI_API_KEY", configs);
-    if key.is_empty() {
-        return Err("Configure Gemini in Account (GEMINI_API_KEY).".into());
+    let oauth = if key.is_empty() { gemini_oauth_token() } else { None };
+    if key.is_empty() && oauth.is_none() {
+        return Err("Configure Gemini in Account (API key or Sign in with Google).".into());
     }
-    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={key}");
     let body = json!({ "contents": [{ "parts": [{ "text": prompt }] }] }).to_string();
-    let out = hidden_cmd("curl")
-        .args(["-sS", "--max-time", "45", "-H", "Content-Type: application/json", "-d", &body, &url])
-        .output()
-        .map_err(|e| format!("curl error: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("curl failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    let resp = if !key.is_empty() {
+        let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent?key={key}");
+        http_agent(45)
+            .post(&url)
+            .set("Content-Type", "application/json")
+            .send_string(&body)
+    } else {
+        let tok = oauth.unwrap_or_default();
+        let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{model_id}:generateContent");
+        http_agent(45)
+            .post(&url)
+            .set("Content-Type", "application/json")
+            .set("Authorization", &format!("Bearer {tok}"))
+            .send_string(&body)
     }
-    let json: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("Invalid JSON: {e}"))?;
+    .map_err(ureq_err_to_string)?;
+    let text = resp.into_string().map_err(|e| format!("read error: {e}"))?;
+    let json: Value = serde_json::from_str(&text).map_err(|e| format!("Invalid JSON: {e}"))?;
     if let Some(err) = json.get("error").and_then(|e| e.get("message")).and_then(|m| m.as_str()) {
         return Err(err.to_string());
     }
@@ -1535,6 +1856,148 @@ fn search_files_recursive(dir: &std::path::Path, query_lc: &str, visited: &mut u
     }
 }
 
+fn collapse_consecutive_steps(steps: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for s in steps {
+        if let Some(last) = out.last_mut() {
+            if last == s {
+                *last = format!("{s} (x2)");
+                continue;
+            } else if let Some(prefix) = last.strip_prefix(&format!("{s} (x"))
+                && let Some(num) = prefix.strip_suffix(')')
+                && let Ok(n) = num.parse::<usize>()
+            {
+                *last = format!("{s} (x{})", n + 1);
+                continue;
+            }
+        }
+        out.push(s.clone());
+    }
+    out
+}
+
+fn format_unix_timestamp_tooltip(ts: u64) -> String {
+    let days = (ts / 86400) as i64;
+    let tod = ts % 86400;
+    let hh = tod / 3600;
+    let mm = (tod % 3600) / 60;
+    let ss = tod % 60;
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm)
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02} UTC")
+}
+
+fn describe_shell_command(cmd: &str) -> (String, String) {
+    let lower = cmd.to_ascii_lowercase();
+    let target = cmd
+        .split([' ', '"', '\'', ';', ',', '|', '(', ')'])
+        .filter_map(|tok| {
+            if tok.contains('[') || tok.contains(']') || tok.contains('$') {
+                return None;
+            }
+            let trimmed = tok.trim_end_matches(['\\', '/', ':']);
+            let base = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+            let bl = base.to_ascii_lowercase();
+            let is_dotnet_or_prop = bl.starts_with("system.")
+                || bl.starts_with("io.")
+                || bl.ends_with(".file")
+                || bl.ends_with(".length")
+                || bl.ends_with(".fullname")
+                || bl.ends_with(".name")
+                || bl.ends_with(".count")
+                || bl.ends_with(".tostring")
+                || bl.ends_with(".exists")
+                || bl.ends_with(".value")
+                || bl.ends_with(".hash");
+            if base.contains('.')
+                && base.len() >= 3
+                && base.len() <= 32
+                && !base.starts_with('.')
+                && !base.ends_with('.')
+                && !bl.starts_with("http")
+                && !is_dotnet_or_prop
+            {
+                Some(base.to_string())
+            } else {
+                None
+            }
+        })
+        .next();
+    let with_target = |verb_ing: &str, verb_ed: &str, fallback_ing: &str, fallback_ed: &str| {
+        if let Some(t) = &target {
+            (format!("{verb_ing} {t}"), format!("{verb_ed} {t}"))
+        } else {
+            (fallback_ing.to_string(), fallback_ed.to_string())
+        }
+    };
+    if lower.contains("get-filehash") || lower.contains("sha256") || lower.contains("certutil") {
+        with_target("Hashing", "Hashed", "Hashing files", "Hashed files")
+    } else if lower.contains("get-content") || lower.contains("readallbytes") || lower.contains("readalltext") || lower.contains("filestream") || lower.starts_with("cat ") || lower.starts_with("type ") {
+        with_target("Reading", "Read", "Reading file", "Read file")
+    } else if lower.contains("get-item") {
+        with_target("Inspecting", "Inspected", "Inspecting file", "Inspected file")
+    } else if lower.contains("get-childitem") || lower.starts_with("dir ") || lower.starts_with("ls ") {
+        ("Listing directory".into(), "Listed directory".into())
+    } else if lower.contains("select-string") || lower.starts_with("rg ") || lower.starts_with("grep ") || lower.contains("findstr") {
+        ("Searching files".into(), "Searched files".into())
+    } else if lower.contains("cargo build") || lower.contains("cargo check") {
+        ("Compiling project".into(), "Compiled project".into())
+    } else if lower.contains("cargo test") || lower.contains("npm test") || lower.contains("pytest") {
+        ("Running tests".into(), "Ran tests".into())
+    } else if lower.contains("git status") {
+        ("Checking git status".into(), "Checked git status".into())
+    } else if lower.contains("git diff") {
+        ("Inspecting git diff".into(), "Inspected git diff".into())
+    } else if lower.contains("git commit") {
+        ("Committing changes".into(), "Committed changes".into())
+    } else if lower.contains("git push") {
+        ("Pushing to remote".into(), "Pushed to remote".into())
+    } else if lower.contains("npm install") || lower.contains("pnpm install") || lower.contains("pip install") {
+        ("Installing dependencies".into(), "Installed dependencies".into())
+    } else if lower.contains("[system.io.file]") || lower.contains("[io.file]") || lower.contains("test-path") || lower.contains("measure-object") || lower.contains(".length") || lower.contains("select-object") || lower.contains("foreach") {
+        with_target("Inspecting", "Inspected", "Inspecting files", "Inspected files")
+    } else if lower.contains("get-date") {
+        ("Checking system time".into(), "Checked system time".into())
+    } else if lower.contains("psversiontable") {
+        ("Checking PowerShell version".into(), "Checked PowerShell version".into())
+    } else if lower.contains("get-location") || lower.trim() == "pwd" {
+        ("Checking working directory".into(), "Checked working directory".into())
+    } else {
+        let first_tok = cmd
+            .split_whitespace()
+            .find(|t| !t.starts_with('$') && *t != "=" && !t.starts_with('@'))
+            .unwrap_or("");
+        match first_tok.to_ascii_lowercase().as_str() {
+            "git" | "cargo" | "npm" | "python" | "node" => {
+                let seg = cmd.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+                (format!("Running {seg}"), format!("Ran {seg}"))
+            }
+            "gh" => {
+                let seg = cmd.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
+                (format!("Running {seg}"), format!("Ran {seg}"))
+            }
+            _ => {
+                if let Some(t) = &target {
+                    (format!("Inspecting {t}"), format!("Inspected {t}"))
+                } else if !first_tok.is_empty() && first_tok.len() <= 24 {
+                    (format!("Running {first_tok}"), format!("Ran {first_tok}"))
+                } else {
+                    ("Processing task".into(), "Processed task".into())
+                }
+            }
+        }
+    }
+}
+
 fn execute_agent_tool(
     name: &str,
     args: &Value,
@@ -1698,21 +2161,8 @@ fn execute_agent_tool(
                         format!("Ran {d}")
                     } else if lower_cmd.contains("get-process") {
                         "Checked processes".into()
-                    } else if lower_cmd.contains("get-childitem") || lower_cmd.starts_with("dir ") || lower_cmd.starts_with("ls ") {
-                        "Listed directory".into()
-                    } else if lower_cmd.contains("get-date") {
-                        "Checked system time".into()
-                    } else if lower_cmd.contains("psversiontable") {
-                        "Checked PowerShell version".into()
-                    } else if lower_cmd.contains("get-location") || lower_cmd.trim() == "pwd" {
-                        "Checked working directory".into()
                     } else {
-                        let first_tok = cmd.split_whitespace().next().unwrap_or("");
-                        match first_tok.to_ascii_lowercase().as_str() {
-                            "git" | "cargo" | "npm" | "python" | "node" => format!("Ran {}", cmd.split_whitespace().take(2).collect::<Vec<_>>().join(" ")),
-                            "gh" => format!("Ran {}", cmd.split_whitespace().take(3).collect::<Vec<_>>().join(" ")),
-                            _ => "Ran command".into(),
-                        }
+                        describe_shell_command(cmd).1
                     };
                     (body, step_label)
                 }
@@ -1989,12 +2439,7 @@ fn run_agent_loop(
                                     d.to_string()
                                 } else {
                                     let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-                                    let first = cmd.split_whitespace().next().unwrap_or("");
-                                    match first.to_ascii_lowercase().as_str() {
-                                        "git" | "cargo" => format!("Running {}", cmd.split_whitespace().take(2).collect::<Vec<_>>().join(" ")),
-                                        "gh" => format!("Running {}", cmd.split_whitespace().take(3).collect::<Vec<_>>().join(" ")),
-                                        _ => "Running command".into(),
-                                    }
+                                    describe_shell_command(cmd).0
                                 }
                             }
                             "spawn_bg" => "Starting background task".into(),
@@ -2004,8 +2449,8 @@ fn run_agent_loop(
                     let (tool_out, step_label) = execute_agent_tool(&tool_name, &args, &mut permission_mode, approval_gate, cancel, &mut file_changes);
                     tool_steps.push(step_label.clone());
                     if let Ok(mut pg) = progress.lock() {
-                        pg.tool_steps.push(step_label.clone());
-                        pg.status = step_label;
+                        pg.tool_steps.push(step_label);
+                        pg.status = "Thinking...".into();
                     }
                     transcript.push_str(&format!(
                         "\n\nAssistant called tool {tool_name}:\n{tool_out}\n\nContinue and answer the user (or call another tool if needed)."
@@ -2022,6 +2467,39 @@ fn run_agent_loop(
 }
 
 impl Workbench {
+    pub(super) fn refresh_provider_balance(&mut self, cx: &mut Context<Self>) {
+        let prov = self.agent_chat.selected_provider.unwrap_or("").to_string();
+        self.refresh_provider_balance_for(prov, cx);
+    }
+
+    pub(super) fn refresh_provider_balance_for(&mut self, prov: String, cx: &mut Context<Self>) {
+        if self.agent_chat.live_balance_loading {
+            return;
+        }
+        if prov != "deepseek" && prov != "openrouter" {
+            return;
+        }
+        let configs = load_provider_configs();
+        self.agent_chat.live_balance_loading = true;
+        self.agent_chat.live_balance_ts = now_unix_secs();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { fetch_provider_balance(&prov, &configs) })
+                .await;
+            let _ = this.update(cx, |wb, cx| {
+                wb.agent_chat.live_balance_loading = false;
+                wb.agent_chat.live_balance = Some(match res {
+                    Ok(s) => s,
+                    Err(e) => format!("Error: {e}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn open_agent_chat_link(&mut self, href: &str, window: &mut Window, cx: &mut Context<Self>) {
         if href.starts_with("http://") || href.starts_with("https://") {
             self.open_notification_link(href, window, cx);
@@ -2088,9 +2566,29 @@ impl Workbench {
         if prompt.is_empty() && self.agent_chat.attachments.is_empty() {
             return;
         }
-        let attached = std::mem::take(&mut self.agent_chat.attachments);
-        if !prompt.is_empty() && self.agent_chat.prompt_history.last().map(|s| s.as_str()) != Some(prompt.as_str()) {
-            self.agent_chat.prompt_history.push(prompt.clone());
+        let mut attached = std::mem::take(&mut self.agent_chat.attachments);
+        let raw_for_history = prompt.clone();
+        if !self.agent_chat.dropped_paths.is_empty() {
+            let mut pairs: Vec<(String, PathBuf)> = self.agent_chat.dropped_paths.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+            for (name, path) in pairs {
+                let needle_2 = format!("@\u{00a0}\u{00a0}{name}");
+                let needle_1 = format!("@\u{00a0}{name}");
+                let needle_0 = format!("@{name}");
+                let hit = prompt.contains(&needle_2) || prompt.contains(&needle_1) || prompt.contains(&needle_0);
+                if hit {
+                    let url = format!("file:///{}", path.display().to_string().replace('\\', "/").replace(' ', "%20"));
+                    let link = format!("[{name}]({url})");
+                    prompt = prompt.replace(&needle_2, &link).replace(&needle_1, &link).replace(&needle_0, &link);
+                    if !attached.iter().any(|p| p == &path) {
+                        attached.push(path);
+                    }
+                }
+            }
+        }
+        prompt = prompt.replace('\u{00a0}', " ");
+        if !raw_for_history.is_empty() && self.agent_chat.prompt_history.last().map(|s| s.as_str()) != Some(raw_for_history.as_str()) {
+            self.agent_chat.prompt_history.push(raw_for_history);
         }
         self.agent_chat.history_cursor = None;
         self.agent_chat.input.set_value(String::new());
@@ -2175,8 +2673,7 @@ impl Workbench {
         if let Some(shell_cmd) = prompt.strip_prefix('!').map(str::trim).filter(|s| !s.is_empty()) {
             let shell_cmd = shell_cmd.to_string();
             self.agent_chat.sending = true;
-        self.agent_chat.request_gen = self.agent_chat.request_gen.wrapping_add(1);
-        let req_gen = self.agent_chat.request_gen;
+            self.agent_chat.request_gen = self.agent_chat.request_gen.wrapping_add(1);
             let short_cmd: String = shell_cmd.chars().take(40).collect();
             self.agent_chat.activity_status = Some(format!("Running command: {short_cmd}"));
             self.agent_chat.activity_steps = vec![format!("PowerShell: {short_cmd}")];
@@ -2463,22 +2960,7 @@ impl Workbench {
                 wb.agent_chat.activity_status = None;
                 wb.agent_chat.streaming_reply.clear();
                 wb.agent_chat.activity_steps.clear();
-                let mut done_steps: Vec<String> = Vec::new();
-                for s in tool_steps {
-                    if let Some(last) = done_steps.last_mut() {
-                        if *last == s {
-                            *last = format!("{s} (x2)");
-                            continue;
-                        } else if let Some(prefix) = last.strip_prefix(&format!("{s} (x"))
-                            && let Some(num) = prefix.strip_suffix(')')
-                            && let Ok(n) = num.parse::<usize>()
-                        {
-                            *last = format!("{s} (x{})", n + 1);
-                            continue;
-                        }
-                    }
-                    done_steps.push(s);
-                }
+                let mut done_steps = collapse_consecutive_steps(&tool_steps);
                 let secs = started.elapsed().as_secs().max(1);
                 let worked = if secs < 60 {
                     format!("Worked for {secs}s")
@@ -2941,11 +3423,6 @@ impl Workbench {
             let show_url = edit_id == "ollama" || edit_id == "custom";
             let focus_field = self.agent_chat.provider_field_focus;
             let key_val = self.agent_chat.provider_key_input.clone();
-            let key_display = if key_val.is_empty() {
-                "API key".to_string()
-            } else {
-                format!("{} ({} chars)", "•".repeat(key_val.len().min(16)), key_val.len())
-            };
             let url_display = if self.agent_chat.provider_url_input.is_empty() {
                 default_url.to_string()
             } else {
@@ -3019,6 +3496,71 @@ impl Workbench {
                                     format!("Enter your {label} API key to connect your account and use {label} models in RSCode.")
                                 }),
                         )
+                        .when(edit_id == "gemini", |el| {
+                            let signed_in = gemini_oauth_token().is_some();
+                            el.child(
+                                div()
+                                    .p_3()
+                                    .rounded(px(8.))
+                                    .bg(bg_elevated)
+                                    .border_1()
+                                    .border_color(border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(fg_primary).child("Google AI Studio"))
+                                            .child(div().text_size(px(11.)).text_color(fg_muted).child(if signed_in {
+                                                "Signed in (~/.gemini/oauth_creds.json)"
+                                            } else {
+                                                "Open Google AI Studio in browser to get an API key"
+                                            })),
+                                    )
+                                    .child(if signed_in {
+                                        div()
+                                            .id("gemini-oauth-signout")
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded(px(6.))
+                                            .bg(rgba(0xf8514918))
+                                            .border_1()
+                                            .border_color(rgba(0xf8514944))
+                                            .text_size(px(11.))
+                                            .text_color(rgba(0xf85149ff))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(rgba(0xf8514933)))
+                                            .on_click(cx.listener(|wb, _, _, cx| {
+                                                if let Some(p) = gemini_oauth_creds_path() {
+                                                    let _ = std::fs::remove_file(p);
+                                                }
+                                                wb.agent_chat.models_status = "Signed out of Google account.".into();
+                                                cx.notify();
+                                            }))
+                                            .child("Sign Out")
+                                    } else {
+                                        div()
+                                            .id("gemini-get-apikey")
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded(px(6.))
+                                            .bg(btn_bg)
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(btn_fg)
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.9))
+                                            .on_click(cx.listener(|wb, _, window, cx| {
+                                                wb.open_agent_chat_link("https://aistudio.google.com/apikey", window, cx);
+                                            }))
+                                            .child("Get API Key →")
+                                    }),
+                            )
+                        })
                         .when(show_key, |el| {
                             el.child(
                                 div()
@@ -3572,67 +4114,292 @@ impl Workbench {
                 pane.into_any_element()
             }
             6 => {
-                let active_prov = self.agent_chat.selected_provider.unwrap_or("");
-                let (h5, d1, d7, d30) = usage_summary(&self.agent_chat.usage_entries, active_prov);
-                let stat_card = |label: &'static str, val: u64| {
-                    div()
-                        .flex_1()
+                let default_prov = self.agent_chat.selected_provider.unwrap_or("");
+                let active_prov: &str = match self.agent_chat.usage_view_provider.as_deref() {
+                    Some("all") => "",
+                    Some(p) => p,
+                    None => default_prov,
+                };
+                let is_credit_only = matches!(active_prov, "deepseek" | "openrouter" | "xai" | "groq" | "ollama");
+                let pref_mode = self.agent_chat.usage_billing_mode;
+                let configs = load_provider_configs();
+                let resolved_mode = resolve_usage_mode(active_prov, if is_credit_only { 0 } else { pref_mode }, &configs);
+                let tok = usage_summary(&self.agent_chat.usage_entries, active_prov);
+                let cost = estimate_cost_usd(&self.agent_chat.usage_entries, active_prov);
+                let mut prov_pills = div().flex().flex_wrap().gap_1p5();
+                for (pid, plabel) in [
+                    ("all", "All"),
+                    ("gemini", "Gemini"),
+                    ("anthropic", "Claude"),
+                    ("openai", "OpenAI"),
+                    ("deepseek", "DeepSeek"),
+                    ("openrouter", "OpenRouter"),
+                    ("groq", "Groq"),
+                    ("xai", "xAI"),
+                    ("ollama", "Ollama"),
+                ] {
+                    let sel = (pid == "all" && active_prov.is_empty()) || active_prov == pid;
+                    prov_pills = prov_pills.child(
+                        div()
+                            .id(gpui::SharedString::from(format!("usage-prov-{pid}")))
+                            .px_2()
+                            .py_1()
+                            .rounded(px(6.))
+                            .bg(if sel { btn_bg } else { rgba(0xffffff0f) })
+                            .border_1()
+                            .border_color(if sel { btn_bg } else { border })
+                            .text_size(px(11.))
+                            .font_weight(if sel { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                            .text_color(if sel { btn_fg } else { fg_muted })
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |wb, _, _, cx| {
+                                wb.agent_chat.usage_view_provider = Some(pid.to_string());
+                                wb.agent_chat.live_balance = None;
+                                wb.agent_chat.live_balance_ts = 0;
+                                if pid == "deepseek" || pid == "openrouter" {
+                                    wb.refresh_provider_balance_for(pid.to_string(), cx);
+                                }
+                                cx.notify();
+                            }))
+                            .child(plabel),
+                    );
+                }
+                let mut pane = div()
+                    .id("settings-usage-body")
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_x_hidden()
+                    .overflow_y_scroll()
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3p5()
+                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(fg_primary).child("Usage & Balance"))
+                    .child(prov_pills)
+                    .child(div().text_size(px(12.)).text_color(fg_muted).child(if active_prov.is_empty() {
+                        "No provider selected. Choose a provider above to inspect its usage and balance.".to_string()
+                    } else {
+                        format!("Local usage recorded for {active_prov}. Stored in ~/.rscode/usage.json.")
+                    }));
+                let configured = !active_prov.is_empty() && is_provider_configured(active_prov, &configs);
+                if !configured {
+                    pane = pane.child(
+                        div()
+                            .p_3()
+                            .rounded(px(8.))
+                            .bg(bg_elevated)
+                            .border_1()
+                            .border_color(border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(div().min_w_0().flex_1().text_size(px(12.)).text_color(fg_muted).child(if active_prov.is_empty() {
+                                "No provider selected. Add or select a provider to view usage.".to_string()
+                            } else {
+                                format!("{active_prov} is not configured yet. Connect it in Providers to track usage.")
+                            }))
+                            .child(
+                                div()
+                                    .id("usage-goto-providers")
+                                    .flex_shrink_0()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(accent)
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.8))
+                                    .on_click(cx.listener(|wb, _, _, cx| {
+                                        wb.agent_chat.settings_tab = 0;
+                                        cx.notify();
+                                    }))
+                                    .child("Go to Providers →"),
+                            ),
+                    );
+                } else {
+                if active_prov == "deepseek" || active_prov == "openrouter" {
+                    let balance_text = if self.agent_chat.live_balance_loading {
+                        "Fetching balance...".to_string()
+                    } else {
+                        self.agent_chat.live_balance.clone().unwrap_or_else(|| "Not fetched yet".to_string())
+                    };
+                    let billing = provider_billing_url(active_prov);
+                    let card = div()
                         .p_3()
                         .rounded(px(8.))
                         .bg(bg_elevated)
                         .border_1()
                         .border_color(border)
                         .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(div().text_size(px(11.)).text_color(fg_muted).child(label))
-                        .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(fg_primary).child(format_tokens(val as u32)))
-                };
-                div()
-                    .id("settings-usage-body")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_5()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(fg_primary).child("Token Usage & Windows"))
-                    .child(div().text_size(px(12.)).text_color(fg_muted).child(format!(
-                        "Estimated local usage for {}. Stored in ~/.rscode/usage.json.",
-                        if active_prov.is_empty() { "all providers" } else { active_prov }
-                    )))
-                    .child(
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(div().text_size(px(11.)).text_color(fg_muted).child("Live Account Balance"))
+                                .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(fg_primary).child(balance_text)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .when_some(billing, |el, (lbl, url)| {
+                                    el.child(
+                                        div()
+                                            .id("usage-billing-link")
+                                            .text_size(px(11.))
+                                            .text_color(accent)
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.8))
+                                            .on_click(cx.listener(move |wb, _, window, cx| {
+                                                wb.open_agent_chat_link(url, window, cx);
+                                            }))
+                                            .child(format!("{lbl} →")),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("usage-balance-refresh")
+                                        .p_1p5()
+                                        .rounded(px(6.))
+                                        .bg(btn_bg)
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.9))
+                                        .on_click(cx.listener(|wb, _, _, cx| {
+                                            let prov = match wb.agent_chat.usage_view_provider.as_deref() {
+                                                Some("all") => String::new(),
+                                                Some(p) => p.to_string(),
+                                                None => wb.agent_chat.selected_provider.unwrap_or("").to_string(),
+                                            };
+                                            wb.refresh_provider_balance_for(prov, cx);
+                                        }))
+                                        .child(self.icon("refresh", 13., 13., btn_fg)),
+                                ),
+                        );
+                    pane = pane.child(card);
+                } else if let Some((lbl, url)) = provider_billing_url(active_prov) {
+                    let is_gemini = active_prov == "gemini";
+                    pane = pane.child(
+                        div()
+                            .p_3()
+                            .rounded(px(8.))
+                            .bg(bg_elevated)
+                            .border_1()
+                            .border_color(border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(div().min_w_0().flex_1().text_size(px(11.5)).text_color(fg_muted).child(if is_gemini {
+                                "Rate limits, quota, and AI credits are managed in Google AI Studio."
+                            } else {
+                                "Live credit balance is not exposed via standard API key for this provider."
+                            }))
+                            .child(
+                                div()
+                                    .id("usage-billing-link")
+                                    .flex_shrink_0()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(accent)
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.8))
+                                    .on_click(cx.listener(move |wb, _, window, cx| {
+                                        wb.open_agent_chat_link(url, window, cx);
+                                    }))
+                                    .child(if is_gemini {
+                                        format!("View quota & billing in {lbl} →")
+                                    } else {
+                                        format!("Check credits in {lbl} →")
+                                    }),
+                            ),
+                    );
+                }
+                if active_prov.is_empty() {
+                    pane = pane.child(
+                        div()
+                            .p_3()
+                            .rounded(px(8.))
+                            .bg(bg_elevated)
+                            .border_1()
+                            .border_color(border)
+                            .text_size(px(12.))
+                            .text_color(fg_muted)
+                            .child("No provider selected. Select a provider above to view balance and usage."),
+                    );
+                } else if active_prov == "ollama" {
+                    pane = pane.child(
+                        div()
+                            .p_3()
+                            .rounded(px(8.))
+                            .bg(bg_elevated)
+                            .border_1()
+                            .border_color(border)
+                            .text_size(px(12.))
+                            .text_color(fg_muted)
+                            .child("Local model (Ollama) — no remote credit or rate limits."),
+                    );
+                } else {
+                    let is_gemini = active_prov == "gemini";
+                    let stat = |label: &'static str, cost_v: f64, tok_v: u64| {
+                        div()
+                            .flex_1()
+                            .p_3()
+                            .rounded(px(8.))
+                            .bg(bg_elevated)
+                            .border_1()
+                            .border_color(border)
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_size(px(11.)).text_color(fg_muted).child(label))
+                            .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(fg_primary).child(if is_gemini {
+                                format_tokens(tok_v as u32)
+                            } else {
+                                format!("${cost_v:.2}")
+                            }))
+                            .child(div().text_size(px(10.5)).text_color(fg_muted).child(if is_gemini {
+                                format!("~${cost_v:.2} est.")
+                            } else {
+                                format!("{} tok", format_tokens(tok_v as u32))
+                            }))
+                    };
+                    pane = pane.child(
                         div()
                             .flex()
                             .gap_2p5()
-                            .child(stat_card("5h Window", h5))
-                            .child(stat_card("Today (24h)", d1))
-                            .child(stat_card("Weekly (7d)", d7))
-                            .child(stat_card("Monthly (30d)", d30)),
-                    )
-                    .child(
-                        div()
-                            .id("settings-usage-reset")
-                            .self_start()
-                            .px_3()
-                            .py_1p5()
-                            .rounded(px(6.))
-                            .bg(rgba(0xf8514918))
-                            .border_1()
-                            .border_color(rgba(0xf8514944))
-                            .text_size(px(11.5))
-                            .text_color(rgba(0xf85149ff))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgba(0xf8514933)))
-                            .on_click(cx.listener(|wb, _, _, cx| {
-                                wb.agent_chat.usage_entries.clear();
-                                save_usage(&wb.agent_chat.usage_entries);
-                                cx.notify();
-                            }))
-                            .child("Reset Usage"),
-                    )
-                    .into_any_element()
+                            .child(stat("Today (24h)", cost.1, tok.1))
+                            .child(stat("Weekly (7d)", cost.2, tok.2))
+                            .child(stat("Monthly (30d)", cost.3, tok.3)),
+                    );
+                }
+                }
+                pane.child(
+                    div()
+                        .id("settings-usage-reset")
+                        .self_start()
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(6.))
+                        .bg(rgba(0xf8514918))
+                        .border_1()
+                        .border_color(rgba(0xf8514944))
+                        .text_size(px(11.5))
+                        .text_color(rgba(0xf85149ff))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgba(0xf8514933)))
+                        .on_click(cx.listener(|wb, _, _, cx| {
+                            wb.agent_chat.usage_entries.clear();
+                            save_usage(&wb.agent_chat.usage_entries);
+                            cx.notify();
+                        }))
+                        .child("Reset Usage"),
+                )
+                .into_any_element()
             }
             7 => {
                 let skills = discover_skills();
@@ -3777,7 +4544,7 @@ impl Workbench {
             (3, "layers", "Context"),
             (4, "book", "Rules"),
             (5, "extensions", "MCP"),
-            (6, "graph", "Usage"),
+            (6, "dashboard", "Usage"),
             (7, "sparkle", "Skills"),
         ];
         let mut sidebar = div()
@@ -4192,10 +4959,7 @@ impl Workbench {
                                 wb.agent_chat.context_menu_open = false;
                                 cx.notify();
                             }))
-                            .on_hover(cx.listener(|wb, hovered: &bool, _, cx| {
-                                wb.agent_chat.hovered_tooltip = hovered.then(|| "Conversation options".into());
-                                cx.notify();
-                            }))
+                            .tooltip(self.title_tooltip("Conversation options".to_string()))
                             .child(self.icon("ellipsis", 14., 14., fg_muted)),
                     )
                     .child(
@@ -4210,10 +4974,7 @@ impl Workbench {
                                 wb.agent_chat.account_open = !wb.agent_chat.account_open;
                                 cx.notify();
                             }))
-                            .on_hover(cx.listener(|wb, hovered: &bool, _, cx| {
-                                wb.agent_chat.hovered_tooltip = hovered.then(|| "Agent Settings".into());
-                                cx.notify();
-                            }))
+                            .tooltip(self.title_tooltip("Agent Settings".to_string()))
                             .child(self.icon("settings-gear", 14., 14., if has_key { rgba(0x4ec970ff) } else { fg_muted })),
                     )
                     .child(
@@ -4223,10 +4984,7 @@ impl Workbench {
                             .rounded(px(6.))
                             .cursor_pointer()
                             .hover(move |s| s.bg(bg_hover))
-                            .on_hover(cx.listener(|wb, hovered: &bool, _, cx| {
-                                wb.agent_chat.hovered_tooltip = hovered.then(|| "New conversation".into());
-                                cx.notify();
-                            }))
+                            .tooltip(self.title_tooltip("New conversation".to_string()))
                             .on_click(cx.listener(|wb, _, _, cx| {
                                 wb.agent_chat.conversations.insert(
                                     0,
@@ -4343,6 +5101,7 @@ impl Workbench {
                     .child(div().pt_2().text_size(px(10.5)).text_color(fg_muted).child("Shift+Tab effort | Up/Down history | / commands | @ context | ! shell")),
             );
         } else {
+            let (known_files, known_files_hash) = collect_conversation_file_paths(&messages);
             self.text_selection.begin(MARKDOWN_TEXTS);
             let md_style = MarkdownStyle {
                 font_size: 13.0,
@@ -4358,31 +5117,106 @@ impl Workbench {
             let code_md_style = MarkdownStyle { font_size: 12.0, line_height: 18.0, ..md_style };
             for (idx, msg) in messages.iter().enumerate() {
                 if msg.is_user {
-                    let blocks = crate::markdown::parse(&crate::markdown::MarkdownString {
-                        value: &msg.text,
-                        is_trusted: &Value::Bool(false),
-                        support_theme_icons: false,
-                        support_html: false,
-                    });
-                    let user_md = self.markdown_blocks(&format!("ai-user-{idx}"), &blocks, md_style, "", cx);
-                    body = body.child(
-                        div().flex().justify_end().w_full().min_w_0().child(
-                            div()
-                                .max_w(gpui::relative(0.85))
-                                .min_w_0()
-                                .px(px(13.))
-                                .py(px(9.))
-                                .rounded(px(12.))
-                                .bg(bg_elevated)
-                                .border_1()
-                                .border_color(border)
-                                .cursor_text()
-                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                    window.blur(cx);
-                                })
-                                .child(user_md),
-                        ),
-                    );
+                    let mut bubble = div()
+                        .max_w(gpui::relative(0.85))
+                        .min_w_0()
+                        .px(px(13.))
+                        .py(px(9.))
+                        .rounded(px(12.))
+                        .bg(bg_elevated)
+                        .border_1()
+                        .border_color(border)
+                        .cursor_text()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.blur(cx);
+                        });
+                    let mut chip_seq = 0usize;
+                    for (li, line) in msg.text.split('\n').enumerate() {
+                        if line.trim().is_empty() {
+                            bubble = bubble.child(div().h(px(6.)));
+                            continue;
+                        }
+                        if line.contains("](file:///") {
+                            let mut row = div().flex().flex_wrap().items_center().gap_1().w_full().min_w_0();
+                            let mut rest = line;
+                            while let Some(lb) = rest.find('[') {
+                                let before = &rest[..lb];
+                                if !before.trim().is_empty() {
+                                    row = row.child(div().text_size(px(13.)).text_color(fg_primary).child(before.to_string()));
+                                }
+                                let after_lb = &rest[lb + 1..];
+                                if let Some(rb) = after_lb.find("](file:///") {
+                                    let fname = &after_lb[..rb];
+                                    let after_url = &after_lb[rb + 2..];
+                                    if let Some(rp) = after_url.find(')') {
+                                        let furl = after_url[..rp].to_string();
+                                        let lower = fname.to_ascii_lowercase();
+                                        let is_exe = lower.ends_with(".exe")
+                                            || lower.ends_with(".dll")
+                                            || lower.ends_with(".bin")
+                                            || lower.ends_with(".msi")
+                                            || lower.ends_with(".app");
+                                        let icon_el: gpui::AnyElement = if is_exe {
+                                            self.icon("settings-gear", 13., 13., rgba(0x8b949eff)).into_any_element()
+                                        } else {
+                                            let p = std::path::Path::new(fname);
+                                            let lang = self.languages.language_of(p, "");
+                                            self.file_icons
+                                                .as_ref()
+                                                .and_then(|icons| icons.file_icon(p, lang, self.theme.kind, 13., 16., rgba(0x8b949eff).into()))
+                                                .map(|d| d.into_any_element())
+                                                .unwrap_or_else(|| self.icon("file", 13., 13., rgba(0x8b949eff)).into_any_element())
+                                        };
+                                        let cid = idx * 1000 + chip_seq;
+                                        chip_seq += 1;
+                                        let tip_path = furl.strip_prefix("file:///").unwrap_or(&furl).replace("%20", " ");
+                                        row = row.child(
+                                            div()
+                                                .id(("user-file-chip", cid))
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .cursor_pointer()
+                                                .tooltip(self.title_tooltip(tip_path))
+                                                .hover(|s| s.opacity(0.85))
+                                                .on_click(cx.listener(move |wb, _, window, cx| {
+                                                    wb.open_agent_chat_link(&furl, window, cx);
+                                                }))
+                                                .child(icon_el)
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgba(0x6c8ae4ff))
+                                                        .child(fname.to_string()),
+                                                ),
+                                        );
+                                        rest = &after_url[rp + 1..];
+                                        continue;
+                                    }
+                                }
+                                row = row.child(div().text_size(px(13.)).text_color(fg_primary).child("["));
+                                rest = after_lb;
+                            }
+                            if !rest.trim().is_empty() {
+                                row = row.child(div().text_size(px(13.)).text_color(fg_primary).child(rest.to_string()));
+                            }
+                            bubble = bubble.child(row);
+                        } else {
+                            let blocks = crate::markdown::parse(&crate::markdown::MarkdownString {
+                                value: line,
+                                is_trusted: &Value::Bool(false),
+                                support_theme_icons: false,
+                                support_html: false,
+                            });
+                            let line_md = self.markdown_blocks(&format!("ai-user-{idx}-{li}"), &blocks, md_style, "", cx);
+                            bubble = bubble.child(line_md);
+                        }
+                    }
+                    body = body.child(div().flex().justify_end().w_full().min_w_0().child(bubble));
                 } else {
                     let mut card = div().flex().flex_col().gap(px(10.)).w_full();
                     if let Some(worked) = &msg.worked_label {
@@ -4426,7 +5260,7 @@ impl Workbench {
                     for (b_idx, block) in parse_markdown_blocks(&msg.text).into_iter().enumerate() {
                         match block {
                             MdBlock::Text(t) => {
-                                let linked = linkify_agent_text(&t);
+                                let linked = linkify_agent_text(&t, &known_files, known_files_hash);
                                 let blocks = crate::markdown::parse(&crate::markdown::MarkdownString {
                                     value: &linked,
                                     is_trusted: &Value::Bool(false),
@@ -4656,6 +5490,7 @@ impl Workbench {
                                     .rounded(px(4.))
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(bg_hover))
+                                    .tooltip(self.title_tooltip("Copy".to_string()))
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(copy_msg_text.clone()));
                                     }))
@@ -4668,6 +5503,7 @@ impl Workbench {
                                     .rounded(px(4.))
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(bg_hover))
+                                    .tooltip(self.title_tooltip("Good response".to_string()))
                                     .on_click(cx.listener(move |wb, _, _, cx| {
                                         if let Some(m) = wb.agent_chat.conversations.get_mut(active_conv_idx).and_then(|c| c.messages.get_mut(idx)) {
                                             m.feedback = if m.feedback == 1 { 0 } else { 1 };
@@ -4684,6 +5520,7 @@ impl Workbench {
                                     .rounded(px(4.))
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(bg_hover))
+                                    .tooltip(self.title_tooltip("Bad response".to_string()))
                                     .on_click(cx.listener(move |wb, _, _, cx| {
                                         if let Some(m) = wb.agent_chat.conversations.get_mut(active_conv_idx).and_then(|c| c.messages.get_mut(idx)) {
                                             m.feedback = if m.feedback == -1 { 0 } else { -1 };
@@ -4700,7 +5537,18 @@ impl Workbench {
                                 } else {
                                     ts
                                 };
-                                div().ml_1().text_size(px(11.5)).text_color(fg_meta).child(label)
+                                let tip_ts = if msg.created_at > 0 {
+                                    format_unix_timestamp_tooltip(msg.created_at)
+                                } else {
+                                    msg.timestamp.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| label.clone())
+                                };
+                                div()
+                                    .id(("gemini-msg-ts", idx))
+                                    .ml_1()
+                                    .text_size(px(11.5))
+                                    .text_color(fg_meta)
+                                    .tooltip(self.title_tooltip(tip_ts))
+                                    .child(label)
                             }),
                     );
                     body = body.child(card);
@@ -4709,6 +5557,7 @@ impl Workbench {
             if self.agent_chat.sending {
                 let status_text = self.agent_chat.activity_status.clone().unwrap_or_else(|| "Working".into());
                 let elapsed = self.agent_chat.elapsed_secs;
+                let steps_open = self.agent_chat.activity_steps_open;
                 let mut act_card = div()
                     .flex()
                     .flex_col()
@@ -4722,14 +5571,25 @@ impl Workbench {
                             .gap_2()
                             .child(
                                 div()
+                                    .id("gemini-act-toggle")
                                     .flex()
                                     .items_center()
                                     .gap_2()
                                     .text_size(px(12.))
                                     .text_color(fg_meta)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|wb, _, _, cx| {
+                                        wb.agent_chat.activity_steps_open = !wb.agent_chat.activity_steps_open;
+                                        cx.notify();
+                                    }))
                                     .child(status_text)
                                     .when(elapsed > 0, |el| el.child(format!("{elapsed}s")))
-                                    .child(self.icon("chevron-right", 12., 12., fg_meta)),
+                                    .child(self.icon(
+                                        if steps_open { "chevron-down" } else { "chevron-right" },
+                                        12.,
+                                        12.,
+                                        fg_meta,
+                                    )),
                             )
                             .child(
                                 div()
@@ -4752,14 +5612,16 @@ impl Workbench {
                                     .child("Cancel"),
                             ),
                     );
-                for step in &self.agent_chat.activity_steps {
-                    act_card = act_card.child(
-                        div()
-                            .pl_5()
-                            .text_size(px(11.))
-                            .text_color(fg_muted)
-                            .child(format!("- {step}")),
-                    );
+                if steps_open {
+                    for step in collapse_consecutive_steps(&self.agent_chat.activity_steps) {
+                        act_card = act_card.child(
+                            div()
+                                .pl_5()
+                                .text_size(px(11.))
+                                .text_color(fg_muted)
+                                .child(format!("- {step}")),
+                        );
+                    }
                 }
                 body = body.child(act_card);
             }
@@ -5241,6 +6103,9 @@ impl Workbench {
             cx.notify();
         })).children(approval_card).children(selection_bar).child(
             div()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .p_2p5()
                 .rounded(px(12.))
                 .bg(bg_elevated)
@@ -5254,12 +6119,20 @@ impl Workbench {
                 })
                 .on_drop(cx.listener(|wb, paths: &gpui::ExternalPaths, window, cx| {
                     let mut snippet = String::new();
+                    let sel_start = wb.agent_chat.input.selection.0.min(wb.agent_chat.input.selection.1);
+                    if sel_start > 0
+                        && let Some(prev) = wb.agent_chat.input.value.chars().nth(sel_start - 1)
+                        && !prev.is_whitespace()
+                    {
+                        snippet.push(' ');
+                    }
                     for p in paths.paths() {
-                        if p.is_dir() {
-                            snippet.push_str(&format!("@folder:{} ", p.display()));
-                        } else {
-                            snippet.push_str(&format!("@file:{} ", p.display()));
-                        }
+                        let name = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| p.display().to_string());
+                        wb.agent_chat.dropped_paths.insert(name.clone(), p.clone());
+                        snippet.push_str(&format!("@\u{00a0}\u{00a0}{name} "));
                     }
                     if !snippet.is_empty() {
                         wb.agent_chat.input.insert(None, &snippet);
@@ -5270,12 +6143,20 @@ impl Workbench {
                 }))
                 .on_drop(cx.listener(|wb, items: &super::explorer_actions::DraggedItems, window, cx| {
                     let mut snippet = String::new();
+                    let sel_start = wb.agent_chat.input.selection.0.min(wb.agent_chat.input.selection.1);
+                    if sel_start > 0
+                        && let Some(prev) = wb.agent_chat.input.value.chars().nth(sel_start - 1)
+                        && !prev.is_whitespace()
+                    {
+                        snippet.push(' ');
+                    }
                     for p in &items.paths {
-                        if p.is_dir() {
-                            snippet.push_str(&format!("@folder:{} ", p.display()));
-                        } else {
-                            snippet.push_str(&format!("@file:{} ", p.display()));
-                        }
+                        let name = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| p.display().to_string());
+                        wb.agent_chat.dropped_paths.insert(name.clone(), p.clone());
+                        snippet.push_str(&format!("@\u{00a0}\u{00a0}{name} "));
                     }
                     if !snippet.is_empty() {
                         wb.agent_chat.input.insert(None, &snippet);
@@ -5289,11 +6170,21 @@ impl Workbench {
                 .gap_2p5()
                 .children(quote_chip)
                 .children(attachments_strip)
-                .child(
+                .child({
+                    let prompt_rows = self
+                        .input_row_count(
+                            InputId::AiChat,
+                            super::input_box_view::WordWrap::On,
+                            &self.agent_chat.input.value,
+                            window,
+                        )
+                        .clamp(1, 7);
+                    let prompt_h = px((prompt_rows as f32 * 19.0 + 9.0).max(28.0));
                     div()
+                        .h(prompt_h)
                         .w_full()
                         .min_w_0()
-                        .h(px(28.))
+                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .on_key_down(cx.listener(|wb, event: &KeyDownEvent, _, cx| {
@@ -5356,8 +6247,8 @@ impl Workbench {
                                 focused: is_focused,
                             },
                             cx,
-                        )),
-                )
+                        ))
+                })
                 .child(
                     div()
                         .flex()
@@ -5942,6 +6833,128 @@ impl Workbench {
                 );
                 menu = menu.child(row_wrap);
             }
+            let active_prov = self.agent_chat.selected_provider.unwrap_or("");
+            let configs = load_provider_configs();
+            let resolved_mode = resolve_usage_mode(active_prov, self.agent_chat.usage_billing_mode, &configs);
+            let tok = usage_summary(&self.agent_chat.usage_entries, active_prov);
+            let cost = estimate_cost_usd(&self.agent_chat.usage_entries, active_prov);
+            let mut usage_footer = div()
+                .mt_1()
+                .border_t_1()
+                .border_color(border)
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("model-menu-usage-footer")
+                        .pt_1p5()
+                        .pb_1()
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(11.))
+                        .text_color(fg_muted)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(bg_hover).text_color(fg_primary))
+                        .on_click(cx.listener(|wb, _, _, cx| {
+                            wb.agent_chat.model_menu_open = false;
+                            wb.agent_chat.account_open = true;
+                            wb.agent_chat.settings_tab = 6;
+                            let prov = wb.agent_chat.selected_provider.unwrap_or("").to_string();
+                            wb.agent_chat.usage_view_provider = Some(if prov.is_empty() { "all".into() } else { prov.clone() });
+                            if (prov == "deepseek" || prov == "openrouter")
+                                && now_unix_secs().saturating_sub(wb.agent_chat.live_balance_ts) > 60
+                            {
+                                wb.refresh_provider_balance_for(prov, cx);
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(self.icon("dashboard", 12., 12., fg_muted))
+                                .child("Usage"),
+                        )
+                        .child(
+                            div()
+                                .id("model-menu-usage-details")
+                                .px_1()
+                                .rounded(px(4.))
+                                .text_color(rgba(0x6c8ae4ff))
+                                .hover(move |s| s.bg(bg_hover))
+                                .child("Details →"),
+                        ),
+                );
+            let mut bars = div().px_3().pb_2().flex().flex_col().gap_1p5();
+            if active_prov.is_empty() {
+                bars = bars.child(div().text_size(px(10.5)).text_color(fg_muted).child("No provider selected"));
+            } else if active_prov == "ollama" {
+                bars = bars.child(div().text_size(px(10.5)).text_color(fg_muted).child("Local (unlimited)"));
+            } else if active_prov == "deepseek" || active_prov == "openrouter" {
+                let bal = if self.agent_chat.live_balance_loading {
+                    "Fetching...".to_string()
+                } else {
+                    self.agent_chat.live_balance.clone().unwrap_or_else(|| "Click refresh".to_string())
+                };
+                bars = bars.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().text_size(px(11.)).text_color(fg_primary).child(bal))
+                        .child(
+                            div()
+                                .id("model-menu-balance-refresh")
+                                .p_1()
+                                .rounded(px(4.))
+                                .bg(rgba(0xffffff12))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(bg_hover))
+                                .on_click(cx.listener(|wb, _, _, cx| {
+                                    cx.stop_propagation();
+                                    wb.refresh_provider_balance(cx);
+                                }))
+                                .child(self.icon("refresh", 11., 11., fg_primary)),
+                        ),
+                );
+            } else {
+                let billing = provider_billing_url(active_prov);
+                let is_gemini = active_prov == "gemini";
+                bars = bars.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .text_size(px(10.5))
+                        .text_color(fg_muted)
+                        .child(if is_gemini {
+                            format!("{} tok (~${:.2}) today", format_tokens(tok.1 as u32), cost.1)
+                        } else {
+                            format!("${:.2} est. (30d)", cost.3)
+                        })
+                        .when_some(billing, |el, (_, url)| {
+                            el.child(
+                                div()
+                                    .id("model-menu-billing-link")
+                                    .text_color(rgba(0x6c8ae4ff))
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.8))
+                                    .on_click(cx.listener(move |wb, _, window, cx| {
+                                        cx.stop_propagation();
+                                        wb.open_agent_chat_link(url, window, cx);
+                                    }))
+                                    .child(if is_gemini { "Quota & Billing →" } else { "Billing →" }),
+                            )
+                        }),
+                );
+            }
+            usage_footer = usage_footer.child(bars);
+            menu = menu.child(usage_footer);
             menu
         });
 
@@ -6116,25 +7129,6 @@ impl Workbench {
                 );
             }
             pop
-        });
-
-        let file_tooltip = self.agent_chat.hovered_file_path.clone().map(|p| {
-            div()
-                .id("gemini-file-tooltip")
-                .absolute()
-                .left(px(12.))
-                .right(px(12.))
-                .top(px(48.))
-                .px_2p5()
-                .py_1p5()
-                .rounded(px(6.))
-                .bg(rgba(0x1e1e1ef5))
-                .border_1()
-                .border_color(rgba(0x4DAAFC88))
-                .text_size(px(11.))
-                .text_color(rgba(0xE2C08DFF))
-                .overflow_hidden()
-                .child(p)
         });
 
         let effort_dropdown = self.agent_chat.effort_menu_open.then(|| {
@@ -6578,23 +7572,6 @@ impl Workbench {
             .children(model_dropdown)
             .children(effort_dropdown)
             .children(slash_popup)
-            .children(file_tooltip)
-            .children(self.agent_chat.hovered_tooltip.clone().map(|tip| {
-                div()
-                    .id("gemini-ui-tooltip")
-                    .absolute()
-                    .right(px(12.))
-                    .top(px(42.))
-                    .px_2()
-                    .py_1()
-                    .rounded(px(6.))
-                    .bg(bg_surface)
-                    .border_1()
-                    .border_color(border)
-                    .text_size(px(11.))
-                    .text_color(fg_primary)
-                    .child(tip)
-            }))
             .children(mode_dropdown)
     }
 }

@@ -1534,6 +1534,7 @@ impl Workbench {
                 Block::Quote(blocks) => self.setting_markdown(&id, blocks, window, cx).into_any_element(),
                 // The browser's `hr`: a 1px inset border on each side.
                 Block::Rule => div().border_1().border_color(gpui::rgb(0x808080)).into_any_element(),
+                Block::Table { .. } => div().into_any_element(),
             });
         }
         column

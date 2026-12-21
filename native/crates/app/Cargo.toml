@@ -50,6 +50,7 @@ textmate = { path = "../textmate" }
 treesitter = { path = "../treesitter" }
 image = { version = "0.25", default-features = false, features = ["png"] }
 url = "2"
+ureq = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"

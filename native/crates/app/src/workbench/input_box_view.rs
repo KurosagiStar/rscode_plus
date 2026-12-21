@@ -768,7 +768,7 @@ impl Workbench {
             "editor.action.clipboardCutAction" => input.insert(None, ""),
             // The find widget's textareas and the SCM input editor keep the line breaks of what is pasted, a
             // single-line input drops them.
-            "editor.action.clipboardPasteAction" if matches!(id, InputId::Find | InputId::Replace | InputId::ScmInput) => input.insert(None, &super::find_widget::textarea_value(&pasted)),
+            "editor.action.clipboardPasteAction" if matches!(id, InputId::Find | InputId::Replace | InputId::ScmInput | InputId::AiChat) => input.insert(None, &super::find_widget::textarea_value(&pasted)),
             "editor.action.clipboardPasteAction" => input.insert(None, &pasted.replace(['\r', '\n'], "")),
             _ => {}
         }))
@@ -790,6 +790,89 @@ impl Workbench {
             cx.stop_propagation();
             self.edit_input_box(id, window, cx, |input| input.insert(None, "\n"));
             return;
+        }
+        if id == InputId::AiChat && keystroke.key == "enter" && modifiers.shift && !modifiers.control && !modifiers.platform && !modifiers.alt && self.input_view(id).marked.is_none() {
+            cx.stop_propagation();
+            self.edit_input_box(id, window, cx, |input| input.insert(None, "\n"));
+            return;
+        }
+        if id == InputId::AiChat
+            && matches!(keystroke.key.as_str(), "backspace" | "delete")
+            && !modifiers.control
+            && !modifiers.platform
+            && !modifiers.alt
+            && self.input_view(id).marked.is_none()
+        {
+            let dropped_names: Vec<String> = self.agent_chat.dropped_paths.keys().cloned().collect();
+            let val = self.agent_chat.input.value.clone();
+            let (sel_a, sel_b) = self.agent_chat.input.selection;
+            if sel_a == sel_b {
+                let caret_byte = val.char_indices().nth(sel_a).map_or(val.len(), |(b, _)| b);
+                let is_bs = keystroke.key == "backspace";
+                let bytes = val.as_bytes();
+                let mut p = 0;
+                let mut hit: Option<(usize, usize)> = None;
+                while p < bytes.len() {
+                    let at_boundary = p == 0 || bytes[p - 1].is_ascii_whitespace();
+                    if at_boundary && let Some((_, end_b)) = match_mention_end(&val, p, &dropped_names) {
+                        if (is_bs && caret_byte > p && caret_byte <= end_b)
+                            || (!is_bs && caret_byte >= p && caret_byte < end_b)
+                        {
+                            hit = Some((p, end_b));
+                            break;
+                        }
+                        p = end_b;
+                    } else {
+                        p += 1;
+                    }
+                }
+                if let Some((start_b, end_b)) = hit {
+                    let start_c = val[..start_b].chars().count();
+                    let end_c = val[..end_b].chars().count();
+                    cx.stop_propagation();
+                    self.edit_input_box(id, window, cx, move |input| {
+                        input.selection = (start_c, end_c);
+                        input.insert(None, "");
+                    });
+                    return;
+                }
+            } else {
+                let ranges = mention_char_ranges(&val, &dropped_names);
+                let (exp_a, exp_b) = expand_selection_over_mentions((sel_a, sel_b), &ranges);
+                if (exp_a, exp_b) != (sel_a, sel_b) {
+                    cx.stop_propagation();
+                    self.edit_input_box(id, window, cx, move |input| {
+                        input.selection = (exp_a, exp_b);
+                        input.insert(None, "");
+                    });
+                    return;
+                }
+            }
+        }
+        if id == InputId::AiChat
+            && matches!(keystroke.key.as_str(), "left" | "right")
+            && !modifiers.control
+            && !modifiers.platform
+            && !modifiers.alt
+            && self.input_view(id).marked.is_none()
+        {
+            let dropped_names: Vec<String> = self.agent_chat.dropped_paths.keys().cloned().collect();
+            let val = self.agent_chat.input.value.clone();
+            let ranges = mention_char_ranges(&val, &dropped_names);
+            let (sel_a, sel_b) = self.agent_chat.input.selection;
+            let go_left = keystroke.key == "left";
+            let target = if go_left { sel_b.saturating_sub(1) } else { sel_b + 1 };
+            if let Some((s, e)) = ranges.into_iter().find(|&(s, e)| target > s && target < e) {
+                let next_head = if go_left { s } else { e };
+                let next_sel = if modifiers.shift {
+                    expand_selection_over_mentions((sel_a, next_head), &mention_char_ranges(&val, &dropped_names))
+                } else {
+                    (next_head, next_head)
+                };
+                cx.stop_propagation();
+                self.edit_input_box(id, window, cx, move |input| input.selection = next_sel);
+                return;
+            }
         }
         if self.input_view(id).marked.is_some() {
             return;
@@ -915,11 +998,27 @@ impl Workbench {
         self.input_view_mut(id).selecting = true;
         let extend = event.modifiers.shift;
         let clicks = event.click_count;
-        self.edit_input_box(id, window, cx, |input| match clicks {
-            1 if extend => input.selection.1 = index,
-            1 => input.selection = (index, index),
-            2 => input.select_word_at(index),
-            _ => input.select_all(),
+        let dropped_for_mouse: Vec<String> = if id == InputId::AiChat {
+            self.agent_chat.dropped_paths.keys().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        let val_for_mouse = if id == InputId::AiChat {
+            self.agent_chat.input.value.clone()
+        } else {
+            String::new()
+        };
+        self.edit_input_box(id, window, cx, |input| {
+            match clicks {
+                1 if extend => input.selection.1 = index,
+                1 => input.selection = (index, index),
+                2 => input.select_word_at(index),
+                _ => input.select_all(),
+            }
+            if id == InputId::AiChat {
+                let ranges = mention_char_ranges(&val_for_mouse, &dropped_for_mouse);
+                input.selection = expand_selection_over_mentions(input.selection, &ranges);
+            }
         });
         if clicks == 1 {
             self.input_view_mut(id).row_end = row_end;
@@ -932,6 +1031,15 @@ impl Workbench {
         }
         let (index, row_end) = self.input_view(id).text.borrow().index_at(f32::from(event.position.x), f32::from(event.position.y));
         self.move_input_caret(id, index, row_end, true, window, cx);
+        if id == InputId::AiChat {
+            let dropped_names: Vec<String> = self.agent_chat.dropped_paths.keys().cloned().collect();
+            let val = self.agent_chat.input.value.clone();
+            let ranges = mention_char_ranges(&val, &dropped_names);
+            let snapped = expand_selection_over_mentions(self.agent_chat.input.selection, &ranges);
+            if snapped != self.agent_chat.input.selection {
+                self.edit_input_box(id, window, cx, move |input| input.selection = snapped);
+            }
+        }
     }
 
     /// Up and Down in a textarea: the caret goes to the closest x on the line above or below, past the first or
@@ -954,6 +1062,9 @@ impl Workbench {
     /// The SCM input's `wordWrap` (scmInput.ts `_getEditorLanguageConfiguration`): `editor.wordWrap` only as a `[scminput]`
     /// override sets it, else `on`. No other input wraps.
     pub(super) fn input_word_wrap(&self, id: InputId) -> WordWrap {
+        if id == InputId::AiChat {
+            return WordWrap::On;
+        }
         if id != InputId::ScmInput {
             return WordWrap::Off;
         }
@@ -1073,7 +1184,7 @@ impl Workbench {
         let multiline_height = px(if id == InputId::ScmInput { self.scm_input_line_height() } else { 19. });
         // scmInput.ts: the SCM input is a code editor, so its first line, caret and placeholder sit at the 2px top
         // padding whatever the field's height, and stay there when a line is added.
-        let top_aligned = id == InputId::ScmInput;
+        let top_aligned = matches!(id, InputId::ScmInput | InputId::AiChat);
         let word_wrap = self.input_word_wrap(id);
         let row_end = view.row_end;
         let layout = view.text.clone();
@@ -1133,9 +1244,41 @@ impl Workbench {
             .on_mouse_move(cx.listener(move |workbench, event, window, cx| workbench.input_mouse_move(id, event, window, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(move |workbench, _, _, _| workbench.input_view_mut(id).selecting = false))
             .on_mouse_up_out(MouseButton::Left, cx.listener(move |workbench, _, _, _| workbench.input_view_mut(id).selecting = false))
-            .child(
+            .child({
+                let dropped_names: Vec<String> = if id == InputId::AiChat {
+                    self.agent_chat.dropped_paths.keys().cloned().collect()
+                } else {
+                    Vec::new()
+                };
+                let mention_icons: std::collections::HashMap<String, crate::file_icons::FileIconGlyph> = if id == InputId::AiChat {
+                    let mut map = std::collections::HashMap::new();
+                    if let Some(icons) = self.file_icons.as_ref() {
+                        let val = self.agent_chat.input.value.as_str();
+                        let bytes = val.as_bytes();
+                        let mut p = 0;
+                        while p < bytes.len() {
+                            let at_boundary = p == 0 || bytes[p - 1].is_ascii_whitespace();
+                            if at_boundary && let Some((ns, te)) = match_mention_end(val, p, &dropped_names) {
+                                let fname = &val[ns..te];
+                                if !map.contains_key(fname) {
+                                    let fpath = std::path::Path::new(fname);
+                                    let lang = self.languages.language_of(fpath, "");
+                                    if let Some(g) = icons.file_icon_glyph(fpath, lang, self.theme.kind, 13., text_color.into()) {
+                                        map.insert(fname.to_string(), g);
+                                    }
+                                }
+                                p = te;
+                            } else {
+                                p += 1;
+                            }
+                        }
+                    }
+                    map
+                } else {
+                    std::collections::HashMap::new()
+                };
                 canvas(
-                    move |bounds, window, _| (id == InputId::ScmInput).then(|| window.insert_hitbox(bounds, HitboxBehavior::Normal)),
+                    move |bounds, window, _| matches!(id, InputId::ScmInput | InputId::AiChat).then(|| window.insert_hitbox(bounds, HitboxBehavior::Normal)),
                     move |bounds, wheel_hitbox, window, cx| {
                         let font: Font = window.text_style().font();
                         let font_size = window.text_style().font_size.to_pixels(window.rem_size());
@@ -1204,6 +1347,39 @@ impl Workbench {
                                             runs.push(TextRun { underline: Some(underline), ..plain(marked.len()) });
                                             runs.push(plain(byte_end - marked.end));
                                         }
+                                        _ if id == InputId::AiChat => {
+                                            let bytes = line_text.as_bytes();
+                                            let mut pos = 0;
+                                            while pos < bytes.len() {
+                                                let at_boundary = pos == 0 || bytes[pos - 1].is_ascii_whitespace();
+                                                if at_boundary && let Some((ns, te)) = match_mention_end(line_text, pos, &dropped_names) {
+                                                    runs.push(TextRun {
+                                                        len: ns - pos,
+                                                        font: font.clone(),
+                                                        color: gpui::rgba(0x00000000).into(),
+                                                        background_color: None,
+                                                        underline: None,
+                                                        strikethrough: None,
+                                                    });
+                                                    runs.push(TextRun {
+                                                        len: te - ns,
+                                                        font: Font { weight: gpui::FontWeight::SEMIBOLD, ..font.clone() },
+                                                        color: gpui::rgba(0x6c8ae4ff).into(),
+                                                        background_color: None,
+                                                        underline: None,
+                                                        strikethrough: None,
+                                                    });
+                                                    pos = te;
+                                                } else {
+                                                    let start = pos;
+                                                    pos += 1;
+                                                    while pos < bytes.len() && !(bytes[pos] == b'@' && bytes[pos - 1].is_ascii_whitespace()) {
+                                                        pos += 1;
+                                                    }
+                                                    runs.push(plain(pos - start));
+                                                }
+                                            }
+                                        }
                                         _ => runs.push(plain(line_text.len())),
                                     }
                                     runs.retain(|run| run.len > 0);
@@ -1218,7 +1394,7 @@ impl Workbench {
                                     char_start += line_text.chars().count() + usize::from(line_ends);
                                 }
                             }
-                            text.cache_key = Some(ShapeKey { display, font, font_size, text_color, marked, wrap_width });
+                            text.cache_key = Some(ShapeKey { display, font: font.clone(), font_size, text_color, marked, wrap_width });
                             text.lines = lines;
                             text.content_width = content_width;
                         }
@@ -1299,6 +1475,48 @@ impl Workbench {
                                 window.paint_quad(fill(gpui::Bounds::new(point(px(left + from), row_top), size(px(to - from), line_height)), selection_color));
                             }
                             let _ = line.paint(point(px(left), row_top), line_height, gpui::TextAlign::Left, None, window, cx);
+                            if id == InputId::AiChat {
+                                let bytes = line.text.as_bytes();
+                                let mut p = 0;
+                                while p < bytes.len() {
+                                    let at_boundary = p == 0 || bytes[p - 1].is_ascii_whitespace();
+                                    if at_boundary && let Some((name_start, tok_end)) = match_mention_end(&line.text, p, &dropped_names) {
+                                        let ix = shaped_x_for_byte(line, &line.text, p);
+                                        let fname = &line.text[name_start..tok_end];
+                                        let lower = fname.to_ascii_lowercase();
+                                        let is_exe = lower.ends_with(".exe")
+                                            || lower.ends_with(".dll")
+                                            || lower.ends_with(".bin")
+                                            || lower.ends_with(".msi")
+                                            || lower.ends_with(".app");
+                                        if is_exe {
+                                            const EXE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><rect x="1.5" y="2" width="13" height="12" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.3"/><rect x="1.5" y="2" width="13" height="3" rx="1" fill="currentColor" opacity="0.45"/><circle cx="8" cy="9.5" r="1.5" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M8 6.8v1.1M8 11.1v1.1M5.3 9.5h1.1M9.6 9.5h1.1M6.1 7.6l.8.8M9.1 10.6l.8.8M9.9 7.6l-.8.8M6.9 10.6l-.8.8" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/></svg>"#;
+                                            let iy = f32::from(row_top) + (f32::from(line_height) - 14.) / 2.;
+                                            let bounds = gpui::Bounds::new(point(px(left + ix), px(iy)), size(px(14.), px(14.)));
+                                            let _ = window.paint_svg(bounds, "__mention_exe_icon__".into(), Some(EXE_SVG), gpui::TransformationMatrix::unit(), gpui::rgba(0x8b949eff).into(), cx);
+                                        } else if let Some(glyph) = mention_icons.get(fname) {
+                                            glyph.paint_at(point(px(left + ix - 1.), row_top + px(1.)), f32::from(line_height), window, cx);
+                                        } else {
+                                            let doc_x = left + ix;
+                                            let doc_y = f32::from(row_top) + (f32::from(line_height) - 12.) / 2.;
+                                            let icon_color: gpui::Hsla = gpui::rgba(0x8b949eff).into();
+                                            window.paint_quad(gpui::quad(
+                                                gpui::Bounds::new(point(px(doc_x), px(doc_y)), size(px(10.), px(12.))),
+                                                px(2.),
+                                                gpui::transparent_black(),
+                                                px(1.2),
+                                                icon_color,
+                                                gpui::BorderStyle::Solid,
+                                            ));
+                                            window.paint_quad(fill(gpui::Bounds::new(point(px(doc_x + 2.5), px(doc_y + 4.)), size(px(5.), px(1.))), icon_color));
+                                            window.paint_quad(fill(gpui::Bounds::new(point(px(doc_x + 2.5), px(doc_y + 7.)), size(px(5.), px(1.))), icon_color));
+                                        }
+                                        p = tok_end;
+                                    } else {
+                                        p += 1;
+                                    }
+                                }
+                            }
                         }
                         if caret_on && selection.is_empty() {
                             let caret_top = px(top + caret_row as f32 * pitch);
@@ -1343,8 +1561,8 @@ impl Workbench {
                         window.handle_input(&focus, ElementInputHandler::new(bounds, workbench), cx);
                     },
                 )
-                .size_full(),
-            )
+                .size_full()
+            })
     }
 }
 
@@ -1373,6 +1591,79 @@ impl Workbench {
         let row = text.row_of(self.input_box(id).unwrap().selection.1, view.row_end).unwrap();
         (text.lines.iter().map(|entry| entry.line.text.to_string()).collect(), row, point(px(text.left), px(text.top + (row as f32 + 0.5) * text.line_height)))
     }
+}
+
+fn match_mention_end(text: &str, at_pos: usize, dropped_names: &[String]) -> Option<(usize, usize)> {
+    let rest = text.get(at_pos..)?;
+    if !rest.starts_with('@') {
+        return None;
+    }
+    let mut name_start = at_pos + 1;
+    while text.get(name_start..).is_some_and(|s| s.starts_with('\u{00a0}')) {
+        name_start += '\u{00a0}'.len_utf8();
+    }
+    let name_rest = text.get(name_start..)?;
+    if name_rest.is_empty() || name_rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+        return None;
+    }
+    let mut best_len: Option<usize> = None;
+    for k in dropped_names {
+        if name_rest.starts_with(k.as_str()) {
+            let end_ok = name_rest[k.len()..].is_empty()
+                || name_rest[k.len()..].starts_with(|c: char| c.is_ascii_whitespace());
+            if end_ok && best_len.is_none_or(|b| k.len() > b) {
+                best_len = Some(k.len());
+            }
+        }
+    }
+    if let Some(len) = best_len {
+        return Some((name_start, name_start + len));
+    }
+    let mut end = name_start;
+    let bytes = text.as_bytes();
+    while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
+        end += 1;
+    }
+    Some((name_start, end))
+}
+
+fn mention_char_ranges(text: &str, dropped_names: &[String]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut p = 0;
+    while p < bytes.len() {
+        let at_boundary = p == 0 || bytes[p - 1].is_ascii_whitespace();
+        if at_boundary && let Some((_, end_b)) = match_mention_end(text, p, dropped_names) {
+            let s = text[..p].chars().count();
+            let e = text[..end_b].chars().count();
+            out.push((s, e));
+            p = end_b;
+        } else {
+            p += 1;
+        }
+    }
+    out
+}
+
+fn expand_selection_over_mentions(sel: (usize, usize), ranges: &[(usize, usize)]) -> (usize, usize) {
+    if sel.0 == sel.1 {
+        let c = sel.0;
+        for &(s, e) in ranges {
+            if c > s && c < e {
+                let snap = if c - s < e - c { s } else { e };
+                return (snap, snap);
+            }
+        }
+        return sel;
+    }
+    let (mut lo, mut hi) = (sel.0.min(sel.1), sel.0.max(sel.1));
+    for &(s, e) in ranges {
+        if s < hi && e > lo {
+            lo = lo.min(s);
+            hi = hi.max(e);
+        }
+    }
+    if sel.0 <= sel.1 { (lo, hi) } else { (hi, lo) }
 }
 
 /// The char offset of a UTF-16 offset into `text`; an offset inside a surrogate pair rounds up.

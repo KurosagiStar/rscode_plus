@@ -678,7 +678,7 @@ fn blocks_widths(blocks: &[crate::markdown::Block], ui_font: &gpui::Font, window
             }
             Block::List { items, .. } => items.iter().map(|item| blocks_widths(item, ui_font, window)).fold(ColumnWidths::default(), ColumnWidths::widest),
             Block::Quote(blocks) => blocks_widths(blocks, ui_font, window),
-            Block::Rule => ColumnWidths::default(),
+            Block::Rule | Block::Table { .. } => ColumnWidths::default(),
         };
         widths = widths.widest(block_widths);
     }

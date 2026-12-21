@@ -16,6 +16,7 @@ pub enum Block {
     /// A fenced or indented code block: its language alias and text without the last newline.
     Code { language: String, text: String },
     List { start: Option<u64>, items: Vec<Vec<Block>> },
+    Table { headers: Vec<Inline>, rows: Vec<Vec<Inline>> },
     Quote(Vec<Block>),
     Rule,
 }
@@ -111,6 +112,12 @@ pub fn plain_text(blocks: &[Block]) -> String {
             Block::Paragraph(inline) | Block::Heading(_, inline) => lines.push(inline.text.clone()),
             Block::Code { text, .. } => lines.push(text.clone()),
             Block::List { items, .. } => lines.extend(items.iter().map(|item| plain_text(item))),
+            Block::Table { headers, rows } => {
+                lines.push(headers.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(" | "));
+                for row in rows {
+                    lines.push(row.iter().map(|c| c.text.as_str()).collect::<Vec<_>>().join(" | "));
+                }
+            }
             Block::Quote(blocks) => lines.push(plain_text(blocks)),
             Block::Rule => {}
         }
@@ -146,7 +153,7 @@ fn parse_blocks(markdown: &MarkdownString, label_images: bool) -> Vec<Block> {
         None => markdown.value.to_owned(),
     };
     let mut builder = Builder { markdown, stack: vec![Container::Root(Vec::new())], styles: Vec::new(), html_spans: Vec::new(), html_span_count: 0, links: 0, image_alt: None, label_images };
-    for event in Parser::new_ext(&value, Options::ENABLE_STRIKETHROUGH) {
+    for event in Parser::new_ext(&value, Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES) {
         builder.event(event);
     }
     match builder.stack.pop() {
@@ -162,6 +169,10 @@ enum Container {
     Code { language: String, text: String },
     List { start: Option<u64>, items: Vec<Vec<Block>> },
     Item(Vec<Block>),
+    Table { headers: Vec<Inline>, rows: Vec<Vec<Inline>> },
+    TableHead(Vec<Inline>),
+    TableRow(Vec<Inline>),
+    TableCell(Inline),
     Quote(Vec<Block>),
 }
 
@@ -217,6 +228,10 @@ impl Builder<'_, '_> {
             }
             Tag::List(start) => Container::List { start, items: Vec::new() },
             Tag::Item => Container::Item(Vec::new()),
+            Tag::Table(_) => Container::Table { headers: Vec::new(), rows: Vec::new() },
+            Tag::TableHead => Container::TableHead(Vec::new()),
+            Tag::TableRow => Container::TableRow(Vec::new()),
+            Tag::TableCell => Container::TableCell(Inline::default()),
             Tag::BlockQuote(_) => Container::Quote(Vec::new()),
             Tag::Strong => return self.styles.push(Style::Bold),
             Tag::Emphasis => return self.styles.push(Style::Italic),
@@ -244,7 +259,7 @@ impl Builder<'_, '_> {
                     self.text(&label, false);
                 }
             }
-            TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::CodeBlock | TagEnd::List(_) | TagEnd::Item | TagEnd::BlockQuote(_) => {
+            TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::CodeBlock | TagEnd::List(_) | TagEnd::Item | TagEnd::Table | TagEnd::TableHead | TagEnd::TableRow | TagEnd::TableCell | TagEnd::BlockQuote(_) => {
                 // The browser closes the spans a block leaves open at its end.
                 self.html_spans.clear();
                 let block = match self.stack.pop().expect("an open container") {
@@ -257,6 +272,26 @@ impl Builder<'_, '_> {
                         Block::Code { language, text }
                     }
                     Container::List { start, items } => Block::List { start, items },
+                    Container::Table { headers, rows } => Block::Table { headers, rows },
+                    Container::TableHead(cells) => {
+                        if let Some(Container::Table { headers, .. }) = self.stack.last_mut() {
+                            *headers = cells;
+                        }
+                        return;
+                    }
+                    Container::TableRow(cells) => {
+                        if let Some(Container::Table { rows, .. }) = self.stack.last_mut() {
+                            rows.push(cells);
+                        }
+                        return;
+                    }
+                    Container::TableCell(inline) => {
+                        match self.stack.last_mut() {
+                            Some(Container::TableHead(cells) | Container::TableRow(cells)) => cells.push(inline),
+                            _ => {}
+                        }
+                        return;
+                    }
                     Container::Quote(blocks) => Block::Quote(blocks),
                     Container::Item(blocks) => {
                         if let Some(Container::List { items, .. }) = self.stack.last_mut() {
@@ -335,7 +370,7 @@ impl Builder<'_, '_> {
             (span.html.inline_block, span.html.border_radius) = (innermost.inline_block, innermost.border_radius);
         }
         let support_icons = self.markdown.support_theme_icons && !code;
-        let Some(Container::Paragraph(inline) | Container::Heading(_, inline)) = self.stack.last_mut() else { return };
+        let Some(Container::Paragraph(inline) | Container::Heading(_, inline) | Container::TableCell(inline)) = self.stack.last_mut() else { return };
         let mut rest = text;
         while !rest.is_empty() {
             let (before, icon, after) = match support_icons.then(|| split_icon(rest)).flatten() {
@@ -396,7 +431,7 @@ pub(crate) fn split_icon(text: &str) -> Option<(&str, &str, &str)> {
         if let Some(close) = text[body_start..].find(')') {
             let body = &text[body_start..body_start + close];
             let name = body.split('~').next().unwrap_or_default();
-            if !name.is_empty() && name.chars().all(|char| char.is_ascii_alphanumeric() || char == '-') {
+            if !name.is_empty() && name.chars().all(|char| char.is_ascii_alphanumeric() || matches!(char, '-' | '_' | '.' | ':')) {
                 return Some((&text[..start], name, &text[body_start + close + 1..]));
             }
         }

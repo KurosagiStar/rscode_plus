@@ -124,6 +124,47 @@ impl FileIconTheme {
             uses_current_color: document["usesCurrentColor"] == true,
         })
     }
+}
+
+#[derive(Clone)]
+pub struct FileIconGlyph {
+    outline: String,
+    scale: f32,
+    glyph_size: f32,
+    color: Rgba,
+}
+
+impl FileIconGlyph {
+    pub fn paint_at(&self, origin: gpui::Point<Pixels>, line_height: f32, window: &mut Window, cx: &mut App) {
+        let width = 16.0_f32;
+        let baseline = chromium_baseline(px(line_height), px(self.glyph_size), px(0.), window.scale_factor()).as_f32();
+        let svg_text = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{line_height}" viewBox="0 0 {width} {line_height}"><path transform="translate(0 {baseline}) scale({} -{})" d="{}"/></svg>"#,
+            self.scale, self.scale, self.outline
+        );
+        let mut hasher = DefaultHasher::new();
+        svg_text.hash(&mut hasher);
+        let path = format!("__file_icon_glyph__{}", hasher.finish());
+        let bounds = Bounds::new(origin, size(px(width), px(line_height)));
+        let _ = window.paint_svg(bounds, path.into(), Some(svg_text.as_bytes()), TransformationMatrix::unit(), self.color.into(), cx);
+    }
+}
+
+impl FileIconTheme {
+    pub fn file_icon_glyph(&self, path: &Path, language_id: &str, kind: ThemeKind, font_size: f32, foreground: Rgba) -> Option<FileIconGlyph> {
+        path.file_name()?;
+        let id = self.definition_id(&path.to_string_lossy().to_lowercase(), language_id, kind)?;
+        let definition = &self.definitions[id];
+        let (outline, units_per_em) = definition.outline.as_ref()?;
+        let glyph_size = font_size * self.font_scale;
+        let scale = glyph_size / units_per_em;
+        Some(FileIconGlyph {
+            outline: outline.clone(),
+            scale,
+            glyph_size,
+            color: definition.color.unwrap_or(foreground),
+        })
+    }
 
     /// The icon of a file in a label box 16px wide and `line_height` tall (iconlabel.css `::before`), the glyph
     /// sitting on the baseline of a line of `font_size` text. `None` when the theme has no glyph for the file.

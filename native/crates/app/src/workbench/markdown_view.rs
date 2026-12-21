@@ -87,14 +87,49 @@ impl Workbench {
             }
             Block::Code { language, text } => self.markdown_code(language, text, model_language, style),
             Block::List { start, items } => {
-                let mut list = div().flex().flex_col().pl(px(20.));
+                let mut list = div().flex().flex_col().w_full().min_w_0().pl(px(20.));
                 for (index, item) in items.iter().enumerate() {
                     let marker = match start {
                         Some(first) => format!("{}.", first + index as u64),
                         None => "\u{2022}".to_owned(),
                     };
-                    let item = self.markdown_blocks(&format!("{id}-{index}"), item, style, model_language, cx).flex_1().gap(px(0.));
-                    list = list.child(div().flex().child(div().absolute().ml(px(-20.)).w(px(16.)).flex().justify_end().child(marker)).child(item));
+                    let item = self.markdown_blocks(&format!("{id}-{index}"), item, style, model_language, cx).flex_1().min_w_0().gap(px(0.));
+                    list = list.child(div().flex().w_full().min_w_0().child(div().absolute().ml(px(-20.)).w(px(16.)).flex().justify_end().child(marker)).child(item));
+                }
+                list
+            }
+            Block::Table { headers, rows } => {
+                let mut list = div().w_full().min_w_0().flex().flex_col().gap_2();
+                for (ri, row) in rows.iter().enumerate() {
+                    let mut entry = div()
+                        .w_full()
+                        .min_w_0()
+                        .pl_2p5()
+                        .border_l_2()
+                        .border_color(gpui::rgba(0xffffff1a))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.));
+                    for (ci, cell) in row.iter().enumerate() {
+                        if cell.text.trim().is_empty() {
+                            continue;
+                        }
+                        let header = headers.get(ci).map(|h| h.text.trim()).unwrap_or("");
+                        if !header.is_empty() && header != "#" {
+                            entry = entry.child(
+                                div()
+                                    .flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(div().flex_shrink_0().text_color(gpui::rgba(0xffffff88)).font_weight(FontWeight::MEDIUM).child(format!("{header}:")))
+                                    .child(div().flex_1().min_w_0().child(self.markdown_inline(&format!("{id}-r{ri}-c{ci}"), cell, style, cx))),
+                            );
+                        } else {
+                            entry = entry.child(div().w_full().min_w_0().child(self.markdown_inline(&format!("{id}-r{ri}-c{ci}"), cell, style, cx)));
+                        }
+                    }
+                    list = list.child(entry);
                 }
                 list
             }
@@ -178,7 +213,28 @@ impl Workbench {
             }
             // shortcut: an icon is not part of its link, so `[$(copy)](command:…)` cannot be clicked; upgrade with ledger.md Later "markdown icon links and images".
             while let Some((_, icon)) = icons.next_if(|(at, _)| *at == index) {
-                row = row.child(self.icon(icon, 16., 16., style.foreground));
+                if let Some(fname) = icon.strip_prefix("seti:") {
+                    let lower = fname.to_ascii_lowercase();
+                    let is_exe = lower.ends_with(".exe")
+                        || lower.ends_with(".dll")
+                        || lower.ends_with(".bin")
+                        || lower.ends_with(".msi")
+                        || lower.ends_with(".app");
+                    let el: AnyElement = if is_exe {
+                        self.icon("settings-gear", 13., 13., gpui::rgba(0x8b949eff)).into_any_element()
+                    } else {
+                        let p = std::path::Path::new(fname);
+                        let lang = self.languages.language_of(p, "");
+                        self.file_icons
+                            .as_ref()
+                            .and_then(|fi| fi.file_icon(p, lang, self.theme.kind, 13., style.line_height, gpui::rgba(0x8b949eff).into()))
+                            .map(|d| d.into_any_element())
+                            .unwrap_or_else(|| self.icon("file", 13., 13., gpui::rgba(0x8b949eff)).into_any_element())
+                    };
+                    row = row.child(el);
+                } else {
+                    row = row.child(self.icon(icon, 16., 16., style.foreground));
+                }
             }
             if char == ' ' {
                 row = row.child(text(self, start..index + 1, cx));
@@ -268,8 +324,11 @@ impl Workbench {
             if span.strike {
                 run.strikethrough = Some(StrikethroughStyle { thickness: px(1.), color: None });
             }
-            if span.link.is_some() {
+            if let Some(link) = span.link.as_deref() {
                 run.color = link_color.into();
+                if link.starts_with("file://") {
+                    font.weight = FontWeight::SEMIBOLD;
+                }
             }
             run.font = font;
             run
@@ -301,28 +360,12 @@ impl Workbench {
         let button = self.markdown_link_button.clone();
         let tip_ranges = ranges.clone();
         let tip_targets = targets.clone();
-        let hover_ranges = ranges.clone();
-        let hover_targets = targets.clone();
-        let hover_wb = workbench.clone();
+        let tooltip_colors = (
+            self.color("editorHoverWidget.background"),
+            self.color("editorHoverWidget.border"),
+            self.color("editorHoverWidget.foreground"),
+        );
         let text = InteractiveText::new(id.to_owned(), text)
-            .on_hover(move |idx, _event, _window, cx| {
-                let next = idx.and_then(|i| {
-                    let pos = hover_ranges.iter().position(|r| r.contains(&i))?;
-                    let raw = &hover_targets[pos];
-                    let label = if let Some(rest) = raw.strip_prefix("file:///").or_else(|| raw.strip_prefix("file://")) {
-                        rest.replace("%20", " ").replace('/', "\\")
-                    } else {
-                        raw.clone()
-                    };
-                    Some(label)
-                });
-                let _ = hover_wb.update(cx, |wb, cx| {
-                    if wb.agent_chat.hovered_file_path != next {
-                        wb.agent_chat.hovered_file_path = next;
-                        cx.notify();
-                    }
-                });
-            })
             .on_click(ranges, move |index, window, cx| {
                 let target = targets[index].clone();
                 let middle = button.get() == MouseButton::Middle;
@@ -339,22 +382,28 @@ impl Workbench {
                 } else {
                     raw.clone()
                 };
-                struct LinkPathTooltip(String);
+                struct LinkPathTooltip {
+                    text: String,
+                    colors: (Rgba, Rgba, Rgba),
+                }
                 impl gpui::Render for LinkPathTooltip {
                     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                        let (background, border, foreground) = self.colors;
                         div()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(4.))
-                            .bg(gpui::rgba(0x1e1e1ef5))
+                            .max_w(px(700.))
+                            .px(px(8.))
+                            .py(px(2.))
+                            .bg(background)
                             .border_1()
-                            .border_color(gpui::rgba(0x454545ff))
-                            .text_size(px(11.))
-                            .text_color(gpui::rgba(0xccccccff))
-                            .child(self.0.clone())
+                            .border_color(border)
+                            .rounded(px(8.))
+                            .text_size(px(12.))
+                            .line_height(px(19.))
+                            .text_color(foreground)
+                            .child(self.text.clone())
                     }
                 }
-                Some(gpui::AppContext::new(cx, |_| LinkPathTooltip(label)).into())
+                Some(gpui::AppContext::new(cx, |_| LinkPathTooltip { text: label, colors: tooltip_colors }).into())
             });
         let text = match pressed {
             Some(pressed) => div().on_any_mouse_down(move |event, _, _| pressed.set(event.button)).child(text).into_any_element(),
