@@ -3,9 +3,10 @@
 //! workspaceCommands.ts `vscode.openFolder` and `vscode.newWindow` for extensions.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use config::workspace::UNTITLED_WORKSPACE_NAME;
-use gpui::{Context, PromptLevel, Window};
+use gpui::{Context, PromptLevel, Task, Window};
 use serde_json::Value;
 
 use super::Workbench;
@@ -19,6 +20,19 @@ use crate::file_dialog::FileDialog;
 use crate::main_thread_quick_open::Owner;
 use crate::quick_input::{Button, Entry, Event, Item, Kind, QuickInput, path_label};
 use crate::recently_opened::{self, Kind as RecentKind};
+
+/// `ThrottledDelayer<void>(800)` of `macOSRecentDocumentsUpdater`.
+const DOCK_DOCUMENTS_DELAY: Duration = Duration::from_millis(800);
+
+/// The app's one pending update of the Dock's recent documents, and the documents it last gave AppKit (`None` until
+/// the first update, which always clears what an earlier run left).
+#[derive(Default)]
+struct DockDocuments {
+    update: Option<Task<()>>,
+    sent: Option<Vec<(PathBuf, bool)>>,
+}
+
+impl gpui::Global for DockDocuments {}
 
 /// `IWindowOpenable`: a folder or `.code-workspace` file opens as the window's workspace, anything else as a file.
 #[derive(Clone, Debug, PartialEq)]
@@ -354,6 +368,8 @@ impl Workbench {
         let mut input = QuickInput::new(0, Kind::QuickPick);
         input.placeholder = Some(crate::nls::localize_key(Some("vs/workbench/browser/actions/windowActions#openRecentPlaceholderMac"), "Select to open (hold Cmd-key to force new window or Option-key for same window)").into_owned());
         input.match_on_description = true;
+        // windowActions.ts `BaseOpenRecentAction`: `contextKey: inRecentFilesPicker`, whose Ctrl+R moves on.
+        input.context_key = Some("inRecentFilesPicker");
         input.set_items(entries);
         let first_is_current = workspace_picks > 0 && recently_opened::path(&picks[0]) == current;
         if picks.len() > usize::from(first_is_current) {
@@ -411,6 +427,32 @@ impl Workbench {
     pub(super) fn recently_opened_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.recently_opened = recently_opened::load(&mut self.shared_storage.lock().unwrap());
         self.update_menubar(window, cx);
+        self.update_dock_documents(cx);
+    }
+
+    /// `macOSRecentDocumentsUpdater`: the Dock's recent documents follow the list 800 ms after its last change, from
+    /// whichever window changed it. The disk is read off the main thread, and AppKit hears only of a changed list.
+    fn update_dock_documents(&mut self, cx: &mut Context<Self>) {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let storage = self.shared_storage.clone();
+        let update = cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(DOCK_DOCUMENTS_DELAY).await;
+            let documents = cx.background_executor().spawn(async move {
+                let recent = recently_opened::load(&mut storage.lock().unwrap());
+                recently_opened::dock_documents(&recent, |path| std::fs::metadata(path).ok().map(|metadata| metadata.is_dir()))
+            }).await;
+            cx.update(|cx| {
+                let dock = cx.default_global::<DockDocuments>();
+                if dock.sent.as_ref() != Some(&documents) {
+                    recently_opened::set_dock_documents(&documents);
+                    dock.sent = Some(documents);
+                }
+            });
+        });
+        // A new change cancels the waiting update, as `ThrottledDelayer.trigger` does.
+        cx.default_global::<DockDocuments>().update = Some(update);
     }
 
     /// menubarControl.ts `onDidChangeWindowFocus`: other windows (processes) change the list, so it is read again

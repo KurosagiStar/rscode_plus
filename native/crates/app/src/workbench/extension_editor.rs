@@ -188,7 +188,7 @@ impl Workbench {
         let tokens_css = self.tokens_css();
         let theme_styles = self.webview_theme_styles();
         let events = self.webview_events(window, cx);
-        let pre = self.app_root.join("src/vs/workbench/contrib/webview/browser/pre");
+        let pre = webview::pre_dir(&self.app_root);
         for editor in &mut self.extension_editors {
             let shown = active.as_deref() == Some(editor.path.as_path());
             if !shown {

@@ -59,6 +59,17 @@ impl RepositoriesView {
             scroll: ScrollHandle::new(),
         }
     }
+
+    pub(super) fn clear_session_state(&mut self) {
+        self.toggled.clear();
+        self.explorer_toggled.clear();
+        self.artifact_groups.clear();
+        self.artifacts.clear();
+        self.requests.clear();
+        self.selected.clear();
+        self.focused = None;
+        self.anchor = None;
+    }
 }
 
 /// A row of the Repositories tree.
@@ -257,14 +268,29 @@ impl Workbench {
         let group = SharedString::from("scm-repositories");
         let guides = self.tree_guides_in_group(group.clone(), depths.collect(), &active);
         let inset = self.pane_row_inset();
-        let mut rows = Vec::new();
+        let scroll_top = -f32::from(self.scm.repositories.scroll.offset().y);
+        let view = scroll_top - 110.0..scroll_top + f32::from(window.viewport_size().height);
+        let space = |height: f32| div().h(px(height)).flex_none().into_any_element();
+        let mut rows: Vec<gpui::AnyElement> = Vec::new();
+        let mut out_of_view = 0.;
         for (index, row) in tree.into_iter().enumerate() {
+            let top = index as f32 * ROW_HEIGHT;
+            if top + ROW_HEIGHT <= view.start || top >= view.end {
+                out_of_view += ROW_HEIGHT;
+                continue;
+            }
+            if out_of_view > 0. {
+                rows.push(space(std::mem::take(&mut out_of_view)));
+            }
             let row = match row {
                 RepositoryRow::Repository { provider, depth, expandable } => self.scm_repositories_row(provider, &repositories, depth, expandable, focused, &base_context, cx),
                 row => self.scm_artifact_row(row, focused, &base_context, cx),
             };
             // modernUI padding.css: the rows sit `pane_row_inset` in from the pane's edges, the guides from the row.
-            rows.push(div().relative().mx(px(inset)).child(row).children(guides.row(index, 0.)));
+            rows.push(div().relative().mx(px(inset)).child(row).children(guides.row(index, 0.)).into_any_element());
+        }
+        if out_of_view > 0. {
+            rows.push(space(out_of_view));
         }
         let list = div().id("scm-repositories").debug_selector(|| "scm-repositories".into()).group(group).track_focus(&self.scm.repositories.focus).children(rows);
         let body = self.scrollable("scm-repositories", Some(&self.scm.repositories.scroll), list, cx).flex_1().into_any_element();
@@ -429,6 +455,7 @@ impl Workbench {
         };
         div()
             .id(gpui::SharedString::from(format!("scm-repositories-row-{handle}")))
+            .debug_selector(move || format!("scm-repositories-row-{handle}"))
             .relative()
             .h(px(ROW_HEIGHT))
             .rounded(px(4.))
@@ -1002,17 +1029,23 @@ impl Workbench {
             }
             _ => return false,
         };
-        self.focus_scm_tree_row(&keys[next], next);
+        self.focus_scm_tree_row(&keys[next], next, keys.len());
         cx.notify();
         true
     }
 
     /// listCommands.ts `navigate`: the row takes the focus and the anchor and scrolls into view; a repository row is
     /// the focused repository (`onTreeDidChangeFocus`).
-    fn focus_scm_tree_row(&mut self, key: &TreeKey, index: usize) {
+    fn focus_scm_tree_row(&mut self, key: &TreeKey, index: usize, count: usize) {
         self.scm.repositories.focused = Some(key.id.clone());
         self.scm.repositories.anchor = Some(key.id.clone());
-        self.scm.repositories.scroll.scroll_to_item(index);
+        let scroll = &self.scm.repositories.scroll;
+        let viewport = f32::from(scroll.bounds().size.height);
+        if viewport > 0.
+            && let Some(scroll_top) = super::scm_view::reveal_offset(index as f32 * ROW_HEIGHT, ROW_HEIGHT, count as f32 * ROW_HEIGHT, viewport, -f32::from(scroll.offset().y))
+        {
+            scroll.set_offset(gpui::point(px(0.), px(-scroll_top)));
+        }
         if key.kind == RowKind::Repository {
             self.focus_scm_repository(Some(key.handle));
         }

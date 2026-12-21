@@ -100,7 +100,7 @@ impl Workbench {
             .when_some(background, |item, background| item.bg(background))
             .when(command.is_some(), |item| self.status_item_hover(item.cursor_pointer(), entry.kind))
             .child(label)
-            .when_some(entry.tooltip.clone(), |item, tooltip| item.child(self.hover_target(format!("status-entry-hover-{}", entry.entry_id), HoverContent::Text(tooltip), HoverOptions::status_bar())))
+            .when_some(entry.tooltip.as_ref().and_then(status_tooltip_content), |item, content| item.child(self.hover_target(format!("status-entry-hover-{}", entry.entry_id), content, HoverOptions::status_bar())))
             .on_click(cx.listener(move |workbench, _, window, cx| {
                 let Some(command) = &command else { return };
                 let (id, args) = match command {
@@ -355,6 +355,14 @@ impl Workbench {
 }
 
 /// statusbarItem.ts: `has-background-color` for an own background or a kind other than standard.
+fn status_tooltip_content(tooltip: &Value) -> Option<HoverContent> {
+    match tooltip {
+        Value::String(text) => Some(HoverContent::Text(text.clone())),
+        Value::Object(map) if map.get("value").and_then(Value::as_str).is_some() => Some(HoverContent::Markdown(tooltip.clone())),
+        _ => None,
+    }
+}
+
 pub(super) fn has_background(entry: &StatusEntry) -> bool {
     entry.background_color.is_some() || entry.kind.is_some()
 }
@@ -393,13 +401,16 @@ mod tests {
 
     use exthost::scan::scan_extension;
     use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext};
+    use serde_json::{Value, json};
 
+    use super::status_tooltip_content;
     use crate::host_sync::HostSync;
     use crate::languages::Languages;
     use crate::main_thread_status_bar::StatusEntry;
     use crate::menus::MenuAction;
     use crate::theme::load_theme;
     use crate::workbench::Workbench;
+    use crate::workbench::hover::HoverContent;
 
     fn right_click(workbench: &gpui::Entity<Workbench>, selector: &'static str, cx: &mut VisualTestContext) -> Vec<(String, String, bool)> {
         cx.update(|window, cx| drop(window.draw(cx)));
@@ -512,5 +523,14 @@ mod tests {
         cx.update(|window, cx| drop(window.draw(cx)));
         assert!(cx.debug_bounds("codicon-sync").is_some(), "$(sync) renders a static sync icon");
         assert!(cx.debug_bounds("codicon-sync-spin").is_none(), "static sync does not spin");
+    }
+
+    #[test]
+    fn markdown_status_bar_tooltip_renders_as_markdown_hover() {
+        let markdown = json!({ "value": "[x](command:foo)", "isTrusted": true, "supportThemeIcons": true });
+        assert!(matches!(status_tooltip_content(&markdown), Some(HoverContent::Markdown(ref value)) if value == &markdown));
+        assert!(matches!(status_tooltip_content(&json!("Plain")), Some(HoverContent::Text(ref text)) if text == "Plain"));
+        assert!(status_tooltip_content(&json!({ "isTrusted": true })).is_none());
+        assert!(status_tooltip_content(&Value::Null).is_none());
     }
 }

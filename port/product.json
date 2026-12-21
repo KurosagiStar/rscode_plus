@@ -10,7 +10,7 @@
 	"updateUrl": "https://github.com/KurosagiStar/rscode_plus/releases",
 	"downloadUrl": "https://github.com/KurosagiStar/rscode_plus/releases/latest",
 	"releaseNotesUrl": "https://github.com/KurosagiStar/rscode_plus/releases",
-	"release": 4,
+	"release": 5,
 	"extensionEnabledApiProposals": {
 		"mrleemurray.theme-2026": [
 			"css"

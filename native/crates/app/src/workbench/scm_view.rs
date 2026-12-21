@@ -113,7 +113,7 @@ impl ScmFrameConfig {
 
 /// listView.ts `reveal` for a variable-height list: the scroll top that brings `[top, top + height)` into view at the
 /// nearest edge, or `None` when already in view.
-fn reveal_offset(top: f32, height: f32, total_height: f32, viewport: f32, scroll_top: f32) -> Option<f32> {
+pub(super) fn reveal_offset(top: f32, height: f32, total_height: f32, viewport: f32, scroll_top: f32) -> Option<f32> {
     let target = match (top < scroll_top, top + height > scroll_top + viewport) {
         (false, false) => return None,
         (true, _) => top,
@@ -317,7 +317,7 @@ impl Workbench {
             && let Some(index) = self.editors.models.iter().position(|model| model.document().is(&scheme, &path))
         {
             self.editors.models.remove(index);
-            self.editors_changed(cx);
+            self.send_host_changes();
         }
         if method == "$unregisterSourceControl"
             && let Some(handle) = handle
@@ -339,7 +339,7 @@ impl Workbench {
             let document = TextDocument::from_text(scheme, &path, "", "utf8".into(), Some("scminput"), &self.languages, &self.settings.lock().unwrap());
             self.editors.open_model(document);
             self.scm.input_models.insert(handle, (scheme.to_string(), path));
-            self.editors_changed(cx);
+            self.send_host_changes();
         }
         self.add_scm_repository_view(handle, cx);
         self.restore_scm_input(handle, cx);
@@ -461,11 +461,27 @@ impl Workbench {
         self.scm.previous_state = Some(PreviousState { all: strings("all"), visible });
     }
 
-    /// `extensionService.onWillStop`: the shown repositories are kept for the extension host's next repositories.
+    /// `extensionService.onWillStop`: the shown repositories are kept for the extension host's next repositories,
+    /// while per-session provider handles and view state are reset so restarted handles starting from 0 register cleanly.
     pub(super) fn scm_extension_host_stopping(&mut self) {
         self.store_scm_view_state();
         self.scm.finished_loading = false;
+        self.scm.finish_loading = None;
+        self.scm.did_select_repository = false;
         self.scm.visible.clear();
+        self.scm.focused = None;
+        self.scm.active = None;
+        self.scm.shown_input = None;
+        self.scm.selected = None;
+        self.scm.collapsed.clear();
+        self.scm.collapsed_folders.clear();
+        self.scm.collapsed_repositories.clear();
+        self.scm.revealed_repositories.clear();
+        self.scm.row_cache.borrow_mut().retain(|_, _| false);
+        self.scm.repositories.clear_session_state();
+        for (_, (scheme, path)) in self.scm.input_models.drain() {
+            self.editors.models.retain(|model| !model.document().is(&scheme, &path));
+        }
     }
 
     /// scmViewService.ts `eventuallyFinishLoading` (`@debounce(5000)`): `didFinishLoadingRepositories` turns true 5 s
@@ -746,7 +762,7 @@ impl Workbench {
     }
 
     /// activity.ts `_updateStatusBar`: the active repository's `statusBarCommands` as `status.scm.<index>` entries.
-    fn refresh_scm_status_entries(&mut self) {
+    pub(super) fn refresh_scm_status_entries(&mut self) {
         self.status_entries.retain(|entry| !entry.entry_id.starts_with("status.scm."));
         let Some(provider) = self.active_scm_provider() else { return };
         let root = provider.root_uri["path"].as_str().map(|path| path.rsplit('/').next().unwrap_or_default().to_string());
@@ -769,7 +785,7 @@ impl Workbench {
                     id: format!("status.scm.{index}"),
                     name: crate::nls::localize_key(Some("vs/workbench/contrib/scm/browser/activity#status.scm"), "Source Control").into_owned(),
                     text: command["title"].as_str().unwrap_or_default().to_string(),
-                    tooltip: Some(tooltip),
+                    tooltip: Some(Value::String(tooltip)),
                     // activity.ts `command.id ? command : undefined`: Git empties the id while a sync runs.
                     command: command["id"].as_str().filter(|id| !id.is_empty()).map(|id| json!({ "id": id, "arguments": command["arguments"] })),
                     color: None,
@@ -1509,8 +1525,8 @@ impl Workbench {
                 workbench.show_context_menu_actions(actions, &menu_context, Bounds::new(event.position, Default::default()), menu_args.clone(), window, cx);
             }))
             .child(self.icon(if collapsed { "chevron-right" } else { "chevron-down" }, TWISTIE, 16., foreground))
-            .child(div().flex_1().min_w_0().ml(px(3.)).overflow_hidden().whitespace_nowrap().child(group.label.clone()))
-            .child(div().invisible().group_hover(id, |actions| actions.visible()).child(actions))
+            .child(div().flex_1().min_w_0().ml(px(3.)).truncate().child(group.label.clone()))
+            .child(div().flex_shrink_0().invisible().group_hover(id, |actions| actions.visible()).child(actions))
             .child(badge)
     }
 
@@ -1539,7 +1555,7 @@ impl Workbench {
             Some((decoration.letter?, color))
         });
         let language = self.languages.language_of(&path, "").to_string();
-        let icon = self.file_icons.as_ref().and_then(|icons| icons.file_icon(&path, &language, self.theme.kind, 13., ROW_HEIGHT, foreground)).unwrap_or_else(|| div().w(px(16.)));
+        let icon = self.file_icons.as_ref().and_then(|icons| icons.file_icon(&path, &language, self.theme.kind, 13., ROW_HEIGHT, foreground)).unwrap_or_else(|| div().w(px(16.)).flex_none());
         let key = (provider.handle, group.handle, Some(resource.handle));
         let selected = self.scm.selected == Some(key);
         let id = gpui::SharedString::from(format!("scm-resource-{}-{}-{}", provider.handle, group.handle, resource.handle));
@@ -1579,15 +1595,32 @@ impl Workbench {
                 workbench.show_context_menu_actions(actions, &context, Bounds::new(event.position, Default::default()), args.clone(), window, cx);
             }))
             .child(self.hover_target(gpui::SharedString::from(format!("{id}-hover")), HoverContent::Text(title), HoverOptions::mouse()))
-            .child(icon.mr(px(6.)))
+            .child(icon.flex_shrink_0().mr(px(6.)))
             // scmViewPane.ts `fileDecorations: { colors: false }`: only the letter takes the decoration's color.
-            .child(div().flex_none().whitespace_nowrap().when(resource.strike_through, |name| name.line_through()).child(name))
-            .child(div().flex_1().min_w_0().ml(px(6.)).overflow_hidden().whitespace_nowrap().text_size(px(12.)).opacity(0.7).child(folder))
-            .child(div().invisible().group_hover(id, |actions| actions.visible()).child(actions))
+            // iconlabel.css `.monaco-icon-label-container`: `flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis`.
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .child(div().min_w_0().truncate().when(resource.strike_through, |name| name.line_through()).child(name))
+                    .when(!folder.is_empty(), |label| label.child(div().flex_1().min_w_0().ml(px(6.)).truncate().text_size(px(12.)).opacity(0.7).child(folder))),
+            )
+            .child(div().flex_shrink_0().invisible().group_hover(id, |actions| actions.visible()).child(actions))
             // scm.css `.monaco-icon-label::after`: a centered 16px box 5px after the label, at fontRamp.css's 11px; 1.148.0
             // `alignBadgeLastCharacter` centers only the last character there, the text before it on its left.
             .children(letter.map(|(letter, color)| {
-                let badge = div().flex_none().ml(px(5.)).flex().text_size(px(11.)).font_weight(gpui::FontWeight::SEMIBOLD).opacity(0.75).text_color(color);
+                let badge = div()
+                    .debug_selector(move || format!("scm-resource-badge-{}-{}-{}", handles.0, handles.1, handles.2))
+                    .flex_none()
+                    .ml(px(5.))
+                    .flex()
+                    .text_size(px(11.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .opacity(0.75)
+                    .text_color(color);
                 match super::file_decorations::split_badge_last_character(&letter) {
                     Some((prefix, last)) => badge.whitespace_nowrap().children((!prefix.is_empty()).then_some(prefix)).child(div().flex_none().w(px(16.)).flex().justify_center().child(last)),
                     None => badge.min_w(px(16.)).justify_center().whitespace_nowrap().child(letter),

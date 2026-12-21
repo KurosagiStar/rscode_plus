@@ -13,6 +13,7 @@ use gpui::{
 };
 
 use super::Workbench;
+use super::editor_view::injected_text_view::{shaped_closest_byte_for_x, shaped_x_for_byte};
 use super::search_editor_widget::SEARCH_EDITOR_FIELDS;
 use super::search_view::{SEARCH_FIELDS, SearchField};
 use crate::commands::Outcome;
@@ -110,6 +111,8 @@ pub struct InputView {
     /// The caret's char offset while it shows at the end of a wrapped row, not at the start of the next one, which is the
     /// same offset (the view position's affinity).
     row_end: Option<usize>,
+    /// The snippet session of an input with a `SnippetController2`.
+    pub(super) snippet: Option<super::input_snippet::InputSnippet>,
     /// The shaped text, its window position, and its scroll offsets.
     text: Rc<RefCell<InputText>>,
 }
@@ -244,7 +247,7 @@ impl InputText {
         let row = ((y - self.top) / self.line_height).floor().max(0.) as usize;
         let row = row.min(self.lines.len().saturating_sub(1));
         let Some(entry) = self.lines.get(row) else { return (0, None) };
-        let byte = entry.line.closest_index_for_x(px(x - self.left + self.scroll));
+        let byte = shaped_closest_byte_for_x(&entry.line, &entry.line.text, x - self.left + self.scroll);
         let index = entry.char_start + entry.line.text[..byte.min(entry.line.text.len())].chars().count();
         (index, self.wraps_at(row).filter(|end| *end == index))
     }
@@ -273,7 +276,7 @@ impl InputText {
 
 impl Default for InputView {
     fn default() -> Self {
-        InputView { marked: None, selecting: false, caret_moved: Instant::now(), blink: None, row_end: None, text: Rc::default() }
+        InputView { marked: None, selecting: false, caret_moved: Instant::now(), blink: None, row_end: None, snippet: None, text: Rc::default() }
     }
 }
 
@@ -288,6 +291,7 @@ impl InputView {
         self.selecting = false;
         self.blink = None;
         self.row_end = None;
+        self.snippet = None;
         self.text = Rc::default();
     }
 
@@ -312,7 +316,7 @@ impl InputView {
 
 fn x_of_char(text: &InputText, value: &str, index: usize) -> f32 {
     let Some((_, line, byte)) = text.line_of(index.min(value.chars().count()), None) else { return 0. };
-    f32::from(line.x_for_index(byte)) - text.scroll
+    shaped_x_for_byte(line, &line.text, byte) - text.scroll
 }
 
 /// What the input element draws besides its value.
@@ -528,7 +532,7 @@ impl Workbench {
     }
 
     /// Runs `edit` on the element's value and restarts the caret blink.
-    pub(super) fn edit_input_box(&mut self, id: InputId, window: &mut Window, cx: &mut Context<Self>, edit: impl FnOnce(&mut InputBox)) -> Outcome {
+    pub(super) fn apply_input_edit(&mut self, id: InputId, window: &mut Window, cx: &mut Context<Self>, edit: impl FnOnce(&mut InputBox)) -> Outcome {
         self.input_view_mut(id).caret_moved = cx.background_executor().now();
         self.input_view_mut(id).row_end = None;
         match id {
@@ -905,7 +909,7 @@ impl Workbench {
         let view = self.input_view(id);
         let text = view.text.borrow();
         let (row, line, byte) = text.line_of(input.selection.1, view.row_end)?;
-        let x = f32::from(line.x_for_index(byte)) + text.left - text.scroll;
+        let x = shaped_x_for_byte(line, &line.text, byte) + text.left - text.scroll;
         let target = match (down, row) {
             (false, 0) => return Some((0, None)),
             (true, row) if row + 1 == text.lines.len() => return Some((input.len(), None)),
@@ -1026,6 +1030,9 @@ impl Workbench {
         let placeholder_color = self.color("input.placeholderForeground");
         let selection_color = self.color(if look.focused { "selection.background" } else { "editor.inactiveSelectionBackground" });
         let selection_color = if self.theme.color("selection.background").is_some() { selection_color } else { self.color("editor.selectionBackground") };
+        let colors = |key: &str| (self.theme.color(&format!("editor.snippet{key}HighlightBackground")), self.theme.color(&format!("editor.snippet{key}HighlightBorder")));
+        let (tabstop, final_tabstop) = (colors("Tabstop"), colors("FinalTabstop"));
+        let placeholders: Vec<_> = self.input_snippet(id).map(|snippet| snippet.placeholders()).unwrap_or_default().into_iter().map(|(range, is_final)| (byte_at(range.start)..byte_at(range.end), is_final)).collect();
         let caret_on = look.focused && self.input_caret_on(id, cx.background_executor().now().saturating_duration_since(view.caret_moved));
         // A Monaco cursor is `lineHeight` tall; these inputs' elements are one editor line.
         let full_height_caret = matches!(id, InputId::SettingsSearch | InputId::DebugConsole);
@@ -1194,7 +1201,7 @@ impl Workbench {
                             caret_row -= 1;
                         }
                         let caret_entry = &text.lines[caret_row];
-                        let caret_x = f32::from(caret_entry.line.x_for_index(caret - caret_entry.byte_start));
+                        let caret_x = shaped_x_for_byte(&caret_entry.line, &caret_entry.line.text, caret - caret_entry.byte_start);
                         let width = box_width;
                         let content_width = text.content_width;
                         let mut scroll = text.scroll;
@@ -1241,9 +1248,19 @@ impl Workbench {
                             let start = entry.byte_start;
                             let line = &entry.line;
                             let end = start + line.text.len();
+                            // snippetSession.css `.snippet-placeholder` and `.finish-snippet-placeholder`: an empty one is 2px wide.
+                            for (range, is_final) in placeholders.iter().filter(|(range, _)| range.start <= end && range.end >= start) {
+                                let from = shaped_x_for_byte(line, &line.text, range.start.max(start) - start);
+                                let to = shaped_x_for_byte(line, &line.text, range.end.min(end) - start);
+                                let (background, border) = if *is_final { final_tabstop } else { tabstop };
+                                let width = (to - from).max(if *is_final { 0. } else { 2. });
+                                let transparent = gpui::transparent_black();
+                                let bounds = gpui::Bounds::new(point(px(left + from), row_top), size(px(width), line_height));
+                                window.paint_quad(gpui::quad(bounds, px(0.), background.map_or(transparent, Into::into), px(if border.is_some() { 1. } else { 0. }), border.map_or(transparent, Into::into), gpui::BorderStyle::Solid));
+                            }
                             if !selection.is_empty() && selection.start <= end && selection.end > start {
-                                let from = f32::from(line.x_for_index(selection.start.max(start) - start));
-                                let to = f32::from(line.x_for_index(selection.end.min(end) - start));
+                                let from = shaped_x_for_byte(line, &line.text, selection.start.max(start) - start);
+                                let to = shaped_x_for_byte(line, &line.text, selection.end.min(end) - start);
                                 window.paint_quad(fill(gpui::Bounds::new(point(px(left + from), row_top), size(px(to - from), line_height)), selection_color));
                             }
                             let _ = line.paint(point(px(left), row_top), line_height, gpui::TextAlign::Left, None, window, cx);
