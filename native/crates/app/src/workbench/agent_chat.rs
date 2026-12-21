@@ -18,9 +18,9 @@ fn hidden_cmd(program: &str) -> Command {
 }
 
 const COL_DIR: u32 = 0xE2C08DFF;
-const COL_FILE: u32 = 0x4DAAFCFF;
+const COL_FILE: u32 = 0x6C8AE4FF;
 const COL_THOUGHT: u32 = 0x8B949EFF;
-const COL_TEXT: u32 = 0xCCCCCCFF;
+const COL_TEXT: u32 = 0xE4E4E7FF;
 
 use gpui::prelude::*;
 use gpui::{ClipboardItem, Context, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Window, div, img, px, rgba, svg};
@@ -177,6 +177,8 @@ pub(super) struct ChatMessage {
     pub changes: Vec<FileChange>,
     #[serde(default)]
     pub changes_open: bool,
+    #[serde(default)]
+    pub feedback: i8,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -286,6 +288,90 @@ fn save_ai_prefs(prefs: &AiPrefs) {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct ApprovalRequest {
+    pub tool_name: String,
+    pub title: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApprovalDecision {
+    AllowOnce,
+    AlwaysTurbo,
+    Deny,
+}
+
+pub(crate) struct ApprovalGate {
+    state: std::sync::Mutex<(Option<ApprovalRequest>, Option<ApprovalDecision>)>,
+    cvar: std::sync::Condvar,
+}
+
+impl ApprovalGate {
+    pub(crate) fn new() -> Self {
+        Self { state: std::sync::Mutex::new((None, None)), cvar: std::sync::Condvar::new() }
+    }
+
+    pub(crate) fn current(&self) -> Option<ApprovalRequest> {
+        self.state.lock().ok().and_then(|g| g.0.clone())
+    }
+
+    pub(crate) fn respond(&self, decision: ApprovalDecision) {
+        if let Ok(mut g) = self.state.lock() {
+            g.0 = None;
+            g.1 = Some(decision);
+            self.cvar.notify_all();
+        }
+    }
+
+    pub(crate) fn cancel(&self) {
+        if let Ok(mut g) = self.state.lock() {
+            g.0 = None;
+            g.1 = Some(ApprovalDecision::Deny);
+            self.cvar.notify_all();
+        }
+    }
+
+    pub(crate) fn request(&self, req: ApprovalRequest, cancel_flag: &std::sync::atomic::AtomicBool) -> ApprovalDecision {
+        let mut g = match self.state.lock() {
+            Ok(g) => g,
+            Err(_) => return ApprovalDecision::Deny,
+        };
+        g.0 = Some(req);
+        g.1 = None;
+        loop {
+            if let Some(d) = g.1.take() {
+                g.0 = None;
+                return d;
+            }
+            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                g.0 = None;
+                return ApprovalDecision::Deny;
+            }
+            let (next, _) = match self.cvar.wait_timeout(g, std::time::Duration::from_millis(200)) {
+                Ok(pair) => pair,
+                Err(_) => return ApprovalDecision::Deny,
+            };
+            g = next;
+        }
+    }
+}
+
+fn needs_approval(mode: usize, tool: &str, is_mutating_cmd: bool) -> bool {
+    match mode {
+        2 => false, // Turbo
+        1 => tool == "write_file" || tool == "edit_file" || (tool == "run_command" && is_mutating_cmd), // Auto
+        _ => tool == "write_file" || tool == "edit_file" || tool == "run_command", // Request Review
+    }
+}
+
+struct LiveAgentProgress {
+    status: String,
+    tool_steps: Vec<String>,
+    plan_steps: Vec<(String, u8)>,
+    streaming_text: String,
+}
+
 pub(crate) struct AgentChatState {
     pub visible: bool,
     pub models: Vec<ModelEntry>,
@@ -321,6 +407,13 @@ pub(crate) struct AgentChatState {
     pub activity_status: Option<String>,
     pub activity_steps: Vec<String>,
     pub plan_steps: Vec<(String, u8)>,
+    pub queued_messages: Vec<String>,
+    pub queue_collapsed: bool,
+    pub elapsed_secs: u64,
+    pub streaming_reply: String,
+    pub initial_scrolled: bool,
+    pub scrollbar_hovered: bool,
+    pub scrollbar_dragging: bool,
     pub settings_open: bool,
     pub show_tok_per_sec: bool,
     pub memory_enabled: bool,
@@ -333,6 +426,8 @@ pub(crate) struct AgentChatState {
     pub executor_model_idx: usize,
     pub request_gen: u64,
     pub cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub approval_gate: std::sync::Arc<ApprovalGate>,
+    pub pending_approval: Option<ApprovalRequest>,
     pub focus: Option<FocusHandle>,
     pub input: InputBox,
     pub input_view: InputView,
@@ -411,6 +506,13 @@ impl AgentChatState {
             activity_status: None,
             activity_steps: Vec::new(),
             plan_steps: Vec::new(),
+            queued_messages: Vec::new(),
+            queue_collapsed: false,
+            elapsed_secs: 0,
+            streaming_reply: String::new(),
+            initial_scrolled: false,
+            scrollbar_hovered: false,
+            scrollbar_dragging: false,
             settings_open: false,
             show_tok_per_sec: true,
             memory_enabled: true,
@@ -421,6 +523,8 @@ impl AgentChatState {
             executor_model_idx: 1,
             request_gen: 0,
             cancel_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            approval_gate: std::sync::Arc::new(ApprovalGate::new()),
+            pending_approval: None,
             focus: None,
             input: InputBox::default(),
             input_view: InputView::default(),
@@ -544,7 +648,73 @@ fn is_dir_like_path(token: &str) -> bool {
     segs >= 2 && (token.ends_with('/') || token.ends_with('\\') || !is_known_file_ext(token))
 }
 
+fn codicon_for_file(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".rs")
+        || lower.ends_with(".ts")
+        || lower.ends_with(".tsx")
+        || lower.ends_with(".js")
+        || lower.ends_with(".jsx")
+        || lower.ends_with(".py")
+        || lower.ends_with(".html")
+        || lower.ends_with(".css")
+        || lower.ends_with(".scss")
+        || lower.ends_with(".c")
+        || lower.ends_with(".cpp")
+        || lower.ends_with(".h")
+        || lower.ends_with(".hpp")
+        || lower.ends_with(".go")
+        || lower.ends_with(".java")
+        || lower.ends_with(".ps1")
+        || lower.ends_with(".sh")
+        || lower.ends_with(".sql")
+    {
+        "file-code"
+    } else if lower.ends_with(".json") || lower.ends_with(".toml") || lower.ends_with(".yml") || lower.ends_with(".yaml") {
+        "json"
+    } else if lower.ends_with(".md") {
+        "markdown"
+    } else if lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".gif")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".svg")
+    {
+        "file-media"
+    } else if lower.ends_with(".zip")
+        || lower.ends_with(".7z")
+        || lower.ends_with(".rar")
+        || lower.ends_with(".tar")
+        || lower.ends_with(".gz")
+    {
+        "file-zip"
+    } else if lower.ends_with(".exe") || lower.ends_with(".dll") || lower.ends_with(".msi") {
+        "file-binary"
+    } else {
+        "file"
+    }
+}
+
 fn linkify_agent_text(input: &str) -> String {
+    thread_local! {
+        static LINKIFY_CACHE: std::cell::RefCell<HashMap<String, String>> = std::cell::RefCell::new(HashMap::new());
+    }
+    if let Some(hit) = LINKIFY_CACHE.with(|c| c.borrow().get(input).cloned()) {
+        return hit;
+    }
+    let out = linkify_agent_text_uncached(input);
+    LINKIFY_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() > 512 {
+            map.clear();
+        }
+        map.insert(input.to_string(), out.clone());
+    });
+    out
+}
+
+fn linkify_agent_text_uncached(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 32);
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
@@ -575,11 +745,7 @@ fn linkify_agent_text(input: &str) -> String {
                         format!("file:///{norm}")
                     };
                     let display = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
-                    out.push('[');
-                    out.push_str(display);
-                    out.push_str("](");
-                    out.push_str(&uri);
-                    out.push(')');
+                    out.push_str(&format!("$({}) [{}]({})", codicon_for_file(display), display, uri));
                 } else {
                     for c in &chars[start..i] {
                         out.push(*c);
@@ -631,12 +797,8 @@ fn linkify_agent_text(input: &str) -> String {
             } else {
                 format!("file:///{norm}")
             };
-            out.push('[');
-            out.push_str(core);
-            out.push_str("](");
-            out.push_str(&uri);
-            out.push(')');
-            out.push_str(trail);
+            let display = core.rsplit(['/', '\\']).next().unwrap_or(core);
+            out.push_str(&format!("$({}) [{}]({}){}", codicon_for_file(display), core, uri, trail));
         } else if !core.is_empty() && is_dir_like_path(core) {
             out.push('`');
             out.push_str(core);
@@ -711,12 +873,31 @@ fn fetch_openai_compat_models(
     let Ok(json) = serde_json::from_slice::<Value>(&out.stdout) else { return Vec::new() };
     let mut list = Vec::new();
     if let Some(arr) = json.get("data").and_then(|d| d.as_array()) {
-        for item in arr.iter().take(20) {
+        for item in arr.iter().take(60) {
             if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                let name = item.get("name").and_then(|v| v.as_str()).unwrap_or(id).to_string();
+                let raw_name = item.get("name").and_then(|v| v.as_str()).unwrap_or(id);
+                let name = if raw_name != id
+                    && let Some(suffix) = id.rsplit(['-', '_']).next()
+                    && suffix.len() >= 4
+                    && suffix.chars().all(|c| c.is_ascii_digit())
+                    && !raw_name.contains(suffix)
+                {
+                    format!("{raw_name} {suffix}")
+                } else {
+                    raw_name.to_string()
+                };
                 let ctx_limit = extract_context_limit(item, provider, id);
                 list.push(ModelEntry { id: id.to_string(), name, brand, provider, enabled: true, is_new: false, context_limit: ctx_limit });
             }
+        }
+    }
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+    for m in &list {
+        *name_counts.entry(m.name.clone()).or_insert(0) += 1;
+    }
+    for m in &mut list {
+        if name_counts.get(&m.name).copied().unwrap_or(0) > 1 && m.name != m.id {
+            m.name = format!("{} ({})", m.name, m.id);
         }
     }
     list
@@ -938,14 +1119,34 @@ fn parse_tool_call(reply: &str) -> Option<(String, Value)> {
     if let Some(body) = extract_tag(reply, "run_command") {
         return Some(("run_command".into(), json!({ "command": body })));
     }
-    if let Some(start) = reply.find("<run_command cwd=\"") {
-        let after = &reply[start + 18..];
-        let cwd_end = after.find("\">")?;
-        let cwd = after[..cwd_end].trim().to_string();
-        let body_start = start + 18 + cwd_end + 2;
+    if let Some(start) = reply.find("<run_command ") {
+        let after = &reply[start + 13..];
+        let gt = after.find('>')?;
+        let attrs = &after[..gt];
+        let body_start = start + 13 + gt + 1;
         let body_end = reply[body_start..].find("</run_command>")?;
         let command = reply[body_start..body_start + body_end].trim().to_string();
-        return Some(("run_command".into(), json!({ "cwd": cwd, "command": command })));
+        let read_attr = |name: &str| -> String {
+            let pat = format!("{name}=\"");
+            attrs.find(&pat).and_then(|i| {
+                let rest = &attrs[i + pat.len()..];
+                rest.find('"').map(|e| rest[..e].trim().to_string())
+            }).unwrap_or_default()
+        };
+        let cwd = read_attr("cwd");
+        let desc = read_attr("desc");
+        return Some(("run_command".into(), json!({ "cwd": cwd, "desc": desc, "command": command })));
+    }
+    if let Some(start) = reply.find("<edit_file path=\"") {
+        let after = &reply[start + 17..];
+        let path_end = after.find("\">")?;
+        let path = after[..path_end].trim().to_string();
+        let body_start = start + 17 + path_end + 2;
+        let body_end = reply[body_start..].find("</edit_file>")?;
+        let body = &reply[body_start..body_start + body_end];
+        let find = extract_tag(body, "find")?;
+        let replace = extract_tag(body, "replace")?;
+        return Some(("edit_file".into(), json!({ "path": path, "find": find, "replace": replace })));
     }
     if let Some(start) = reply.find("<write_file path=\"") {
         let after = &reply[start + 18..];
@@ -955,6 +1156,27 @@ fn parse_tool_call(reply: &str) -> Option<(String, Value)> {
         let body_end = reply[body_start..].find("</write_file>")?;
         let content = reply[body_start..body_start + body_end].to_string();
         return Some(("write_file".into(), json!({ "path": path, "content": content })));
+    }
+    if reply.contains("DSML")
+        && let Some(inv) = reply.find("invoke name=\"")
+    {
+        let after = &reply[inv + 13..];
+        let name_end = after.find('"')?;
+        let name = after[..name_end].trim().to_string();
+        let gt = after[name_end..].find('>')?;
+        let payload_start = inv + 13 + name_end + gt + 1;
+        let payload_end = reply[payload_start..].find("</")?;
+        let mut body = reply[payload_start..payload_start + payload_end].trim();
+        if let Some(last_gt) = body.rfind('>') && body.contains("parameter") {
+            body = body[last_gt + 1..].trim();
+        }
+        return match name.as_str() {
+            "list_dir" => Some(("list_dir".into(), json!({ "path": body }))),
+            "read_file" => Some(("read_file".into(), json!({ "path": body }))),
+            "run_command" => Some(("run_command".into(), json!({ "command": body }))),
+            "search_files" => Some(("search_files".into(), json!({ "path": ".", "query": body }))),
+            _ => None,
+        };
     }
     let start = reply.find("<tool name=\"")?;
     let after_name = &reply[start + 12..];
@@ -1023,7 +1245,14 @@ fn search_files_recursive(dir: &std::path::Path, query_lc: &str, visited: &mut u
     }
 }
 
-fn execute_agent_tool(name: &str, args: &Value, auto_approve: bool, file_changes: &mut Vec<FileChange>) -> (String, String) {
+fn execute_agent_tool(
+    name: &str,
+    args: &Value,
+    permission_mode: &mut usize,
+    approval_gate: &ApprovalGate,
+    cancel_flag: &std::sync::atomic::AtomicBool,
+    file_changes: &mut Vec<FileChange>,
+) -> (String, String) {
     match name {
         "list_dir" => {
             let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
@@ -1040,7 +1269,8 @@ fn execute_agent_tool(name: &str, args: &Value, auto_approve: bool, file_changes
                         .collect();
                     names.sort();
                     let body = if names.is_empty() { "(empty directory)".into() } else { names.join("\n") };
-                    (body, format!("Listed {path}"))
+                    let short_name = std::path::Path::new(&path).file_name().and_then(|n| n.to_str()).unwrap_or(&path);
+                    (body, format!("Listed {short_name}"))
                 }
                 Err(e) => (format!("Error listing {path}: {e}"), format!("Failed to list {path}")),
             }
@@ -1051,20 +1281,68 @@ fn execute_agent_tool(name: &str, args: &Value, auto_approve: bool, file_changes
             match std::fs::read_to_string(&path) {
                 Ok(content) => {
                     let snippet: String = content.chars().take(16_000).collect();
-                    (snippet, format!("Read {path}"))
+                    let short_name = std::path::Path::new(&path).file_name().and_then(|n| n.to_str()).unwrap_or(&path);
+                    (snippet, format!("Analyzed {short_name}"))
                 }
                 Err(e) => (format!("Error reading {path}: {e}"), format!("Failed to read {path}")),
+            }
+        }
+        "edit_file" => {
+            let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let find = args.get("find").and_then(|v| v.as_str()).unwrap_or("");
+            let replace = args.get("replace").and_then(|v| v.as_str()).unwrap_or("");
+            let path = expand_tilde(raw);
+            if needs_approval(*permission_mode, "edit_file", false) {
+                let short_name = std::path::Path::new(&path).file_name().and_then(|n| n.to_str()).unwrap_or(&path);
+                let req = ApprovalRequest {
+                    tool_name: "edit_file".into(),
+                    title: format!("Edit {short_name}"),
+                    detail: path.clone(),
+                };
+                match approval_gate.request(req, cancel_flag) {
+                    ApprovalDecision::AlwaysTurbo => *permission_mode = 2,
+                    ApprovalDecision::AllowOnce => {}
+                    ApprovalDecision::Deny => {
+                        return ("Denied by user.".into(), format!("Denied: edit {short_name}"));
+                    }
+                }
+            }
+            let p = std::path::Path::new(&path);
+            let Ok(before) = std::fs::read_to_string(p) else {
+                return (format!("Error: could not read {path}"), format!("Failed to edit {path}"));
+            };
+            if find.is_empty() || !before.contains(find) {
+                return (format!("Error: target text not found in {path}"), format!("Target not found in {path}"));
+            }
+            let after = before.replacen(find, replace, 1);
+            match std::fs::write(p, &after) {
+                Ok(()) => {
+                    let (added, removed) = count_line_diff(&before, &after);
+                    file_changes.push(FileChange { path: path.clone(), added, removed, before: Some(before) });
+                    let short_name = p.file_name().and_then(|n| n.to_str()).unwrap_or(&path);
+                    ("OK".into(), format!("Edited {short_name} (+{added} -{removed})"))
+                }
+                Err(e) => (format!("Error writing {path}: {e}"), format!("Failed to edit {path}")),
             }
         }
         "write_file" => {
             let raw = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
             let path = expand_tilde(raw);
-            if !auto_approve {
-                return (
-                    "Blocked: Turbo (Auto-Approve) is off. Ask the user to enable Turbo or run it manually.".into(),
-                    format!("Blocked (Turbo off): write {path}"),
-                );
+            if needs_approval(*permission_mode, "write_file", false) {
+                let short_name = std::path::Path::new(&path).file_name().and_then(|n| n.to_str()).unwrap_or(&path);
+                let req = ApprovalRequest {
+                    tool_name: "write_file".into(),
+                    title: format!("Write {short_name}"),
+                    detail: path.clone(),
+                };
+                match approval_gate.request(req, cancel_flag) {
+                    ApprovalDecision::AlwaysTurbo => *permission_mode = 2,
+                    ApprovalDecision::AllowOnce => {}
+                    ApprovalDecision::Deny => {
+                        return ("Denied by user.".into(), format!("Denied: write {short_name}"));
+                    }
+                }
             }
             let p = std::path::Path::new(&path);
             let before = std::fs::read_to_string(p).ok();
@@ -1075,7 +1353,8 @@ fn execute_agent_tool(name: &str, args: &Value, auto_approve: bool, file_changes
                 Ok(()) => {
                     let (added, removed) = count_line_diff(before.as_deref().unwrap_or(""), content);
                     file_changes.push(FileChange { path: path.clone(), added, removed, before });
-                    ("OK".into(), format!("Wrote {path} (+{added} -{removed})"))
+                    let short_name = std::path::Path::new(&path).file_name().and_then(|n| n.to_str()).unwrap_or(&path);
+                    ("OK".into(), format!("Edited {short_name} (+{added} -{removed})"))
                 }
                 Err(e) => (format!("Error writing {path}: {e}"), format!("Failed to write {path}")),
             }
@@ -1090,11 +1369,19 @@ fn execute_agent_tool(name: &str, args: &Value, auto_approve: bool, file_changes
                 || lower_cmd.contains("del ")
                 || lower_cmd.contains("remove-item")
                 || lower_cmd.contains("rmdir");
-            if !auto_approve && is_mutating {
-                return (
-                    "Blocked: Turbo (Auto-Approve) is off. Ask the user to enable Turbo or run it manually.".into(),
-                    format!("Blocked (Turbo off): {short_cmd}"),
-                );
+            if needs_approval(*permission_mode, "run_command", is_mutating) {
+                let req = ApprovalRequest {
+                    tool_name: "run_command".into(),
+                    title: "Run command".into(),
+                    detail: cmd.to_string(),
+                };
+                match approval_gate.request(req, cancel_flag) {
+                    ApprovalDecision::AlwaysTurbo => *permission_mode = 2,
+                    ApprovalDecision::AllowOnce => {}
+                    ApprovalDecision::Deny => {
+                        return ("Denied by user.".into(), format!("Denied: {short_cmd}"));
+                    }
+                }
             }
             let mut proc_cmd = hidden_cmd("powershell");
             proc_cmd.env("GIT_TERMINAL_PROMPT", "0");
@@ -1117,7 +1404,27 @@ fn execute_agent_tool(name: &str, args: &Value, auto_approve: bool, file_changes
                     };
                     let snippet: String = combined.chars().take(8_000).collect();
                     let body = if snippet.trim().is_empty() { "(no output)".into() } else { snippet };
-                    (body, format!("Ran: {short_cmd}"))
+                    let step_label = if let Some(d) = args.get("desc").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        format!("Ran {d}")
+                    } else if lower_cmd.contains("get-process") {
+                        "Checked processes".into()
+                    } else if lower_cmd.contains("get-childitem") || lower_cmd.starts_with("dir ") || lower_cmd.starts_with("ls ") {
+                        "Listed directory".into()
+                    } else if lower_cmd.contains("get-date") {
+                        "Checked system time".into()
+                    } else if lower_cmd.contains("psversiontable") {
+                        "Checked PowerShell version".into()
+                    } else if lower_cmd.contains("get-location") || lower_cmd.trim() == "pwd" {
+                        "Checked working directory".into()
+                    } else {
+                        let first_tok = cmd.split_whitespace().next().unwrap_or("");
+                        match first_tok.to_ascii_lowercase().as_str() {
+                            "git" | "cargo" | "npm" | "python" | "node" => format!("Ran {}", cmd.split_whitespace().take(2).collect::<Vec<_>>().join(" ")),
+                            "gh" => format!("Ran {}", cmd.split_whitespace().take(3).collect::<Vec<_>>().join(" ")),
+                            _ => "Ran command".into(),
+                        }
+                    };
+                    (body, step_label)
                 }
                 Err(e) => (format!("Error running command: {e}"), format!("Failed: {short_cmd}")),
             }
@@ -1274,8 +1581,10 @@ fn run_agent_loop(
     history_ctx: &str,
     base_prompt: &str,
     configs: &HashMap<String, ProviderConfig>,
-    auto_approve: bool,
+    mut permission_mode: usize,
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    approval_gate: &std::sync::Arc<ApprovalGate>,
+    progress: &std::sync::Arc<std::sync::Mutex<LiveAgentProgress>>,
 ) -> (Result<String, String>, Vec<String>, Vec<(String, u8)>, Vec<FileChange>) {
     let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
     let cwd = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
@@ -1286,8 +1595,9 @@ fn run_agent_loop(
          You DO have direct access to the user's local filesystem and shell via these simple tags:\n\
          - List a folder: <list_dir>C:\\Users\\...</list_dir>\n\
          - Read a file: <read_file>C:\\path\\to\\file</read_file>\n\
+         - Edit a file (preferred): <edit_file path=\"C:\\path\\to\\file\"><find>exact old text</find><replace>new text</replace></edit_file>\n\
          - Write a file: <write_file path=\"C:\\path\\to\\file\">file contents</write_file>\n\
-         - Run PowerShell: <run_command>command</run_command> or <run_command cwd=\"C:\\dir\">command</run_command>\n\
+         - Run PowerShell: <run_command desc=\"Short action label\">command</run_command> (optional cwd=\"C:\\dir\")\n\
          - Search files: <search_files path=\"C:\\dir\">text</search_files>\n\
          - Background tasks: <spawn_bg>cmd</spawn_bg>, <list_bg/>, <read_bg>id</read_bg>, <kill_bg>id</kill_bg>\n\
          You also have `git` and GitHub CLI (`gh`) authenticated locally via <run_command> (read/comment/edit issues & PRs, clone, pull, commit, push, gh api).\n\
@@ -1312,11 +1622,47 @@ fn run_agent_loop(
                 }
                 let (steps, cleaned) = extract_steps(&reply);
                 if !steps.is_empty() {
-                    plan_steps = steps;
+                    plan_steps = steps.clone();
+                    if let Ok(mut pg) = progress.lock() {
+                        pg.plan_steps = steps;
+                    }
                 }
                 if let Some((tool_name, args)) = parse_tool_call(&cleaned) {
-                    let (tool_out, step_label) = execute_agent_tool(&tool_name, &args, auto_approve, &mut file_changes);
-                    tool_steps.push(step_label);
+                    if let Ok(mut pg) = progress.lock() {
+                        let base = |key: &str| {
+                            args.get(key)
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.rsplit(['/', '\\']).next().unwrap_or(s).to_string())
+                                .unwrap_or_default()
+                        };
+                        pg.status = match tool_name.as_str() {
+                            "list_dir" => format!("Listing {}", base("path")),
+                            "read_file" => format!("Reading {}", base("path")),
+                            "write_file" => format!("Editing {}", base("path")),
+                            "search_files" => format!("Searching {}", args.get("query").and_then(|v| v.as_str()).unwrap_or("")),
+                            "run_command" => {
+                                if let Some(d) = args.get("desc").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                                    d.to_string()
+                                } else {
+                                    let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                                    let first = cmd.split_whitespace().next().unwrap_or("");
+                                    match first.to_ascii_lowercase().as_str() {
+                                        "git" | "cargo" => format!("Running {}", cmd.split_whitespace().take(2).collect::<Vec<_>>().join(" ")),
+                                        "gh" => format!("Running {}", cmd.split_whitespace().take(3).collect::<Vec<_>>().join(" ")),
+                                        _ => "Running command".into(),
+                                    }
+                                }
+                            }
+                            "spawn_bg" => "Starting background task".into(),
+                            _ => "Working".into(),
+                        };
+                    }
+                    let (tool_out, step_label) = execute_agent_tool(&tool_name, &args, &mut permission_mode, approval_gate, cancel, &mut file_changes);
+                    tool_steps.push(step_label.clone());
+                    if let Ok(mut pg) = progress.lock() {
+                        pg.tool_steps.push(step_label.clone());
+                        pg.status = step_label;
+                    }
                     transcript.push_str(&format!(
                         "\n\nAssistant called tool {tool_name}:\n{tool_out}\n\nContinue and answer the user (or call another tool if needed)."
                     ));
@@ -1381,6 +1727,13 @@ impl Workbench {
 
     fn send_gemini_prompt(&mut self, cx: &mut Context<Self>) {
         if self.agent_chat.sending {
+            let queued = self.agent_chat.input.value.trim().to_string();
+            if !queued.is_empty() {
+                self.agent_chat.queued_messages.push(queued);
+                self.agent_chat.input.set_value(String::new());
+                self.agent_chat.draft.clear();
+                cx.notify();
+            }
             return;
         }
         let mut prompt = self.agent_chat.input.value.trim().to_string();
@@ -1415,6 +1768,7 @@ impl Workbench {
                     tok_per_sec: None,
                     changes: Vec::new(),
                     changes_open: false,
+                    feedback: 0,
                 });
             }
             save_conversations(&self.agent_chat.conversations);
@@ -1447,6 +1801,7 @@ impl Workbench {
                     tok_per_sec: None,
                     changes: Vec::new(),
                     changes_open: false,
+                    feedback: 0,
                 });
             }
             cx.notify();
@@ -1465,6 +1820,7 @@ impl Workbench {
                     tok_per_sec: None,
                     changes: Vec::new(),
                     changes_open: false,
+                    feedback: 0,
                 });
             }
             cx.notify();
@@ -1481,7 +1837,7 @@ impl Workbench {
             self.agent_chat.activity_status = Some(format!("Running command: {short_cmd}"));
             self.agent_chat.activity_steps = vec![format!("PowerShell: {short_cmd}")];
             if let Some(conv) = self.agent_chat.conversations.get_mut(conv_idx) {
-                conv.messages.push(ChatMessage { is_user: true, text: prompt.clone(), worked_label: None, thought: None, thought_open: false, timestamp: None, created_at: now_unix_secs(), tok_per_sec: None, changes: Vec::new(), changes_open: false });
+                conv.messages.push(ChatMessage { is_user: true, text: prompt.clone(), worked_label: None, thought: None, thought_open: false, timestamp: None, created_at: now_unix_secs(), tok_per_sec: None, changes: Vec::new(), changes_open: false, feedback: 0 });
             }
             cx.notify();
             cx.spawn(async move |this, cx| {
@@ -1513,6 +1869,7 @@ impl Workbench {
                     tok_per_sec: None,
                     changes: Vec::new(),
                     changes_open: false,
+                    feedback: 0,
                         });
                     }
                     save_conversations(&wb.agent_chat.conversations);
@@ -1554,11 +1911,16 @@ impl Workbench {
         if steps.is_empty() && has_context {
             steps.push("Read referenced context".into());
         }
-        let active_tier_idx = *self.agent_chat.model_tiers.get(model_idx).unwrap_or(&1);
-        steps.push(format!("Analyzed prompt (effort: {})", TIERS[active_tier_idx % TIERS.len()]));
+        let _active_tier_idx = *self.agent_chat.model_tiers.get(model_idx).unwrap_or(&1);
         self.agent_chat.activity_steps = steps;
         let max_chars = ((model.context_limit as usize) * 80 / 100).saturating_mul(4);
         let mut history_ctx = String::new();
+        if self.agent_chat.memory_enabled
+            && let Ok(mem) = std::fs::read_to_string(".rscode/memory.md")
+            && !mem.trim().is_empty()
+        {
+            history_ctx.push_str(&format!("Project memory:\n{}\n\n", mem.trim()));
+        }
         if let Some(conv) = self.agent_chat.conversations.get(conv_idx) {
             if let Some(sum) = &conv.compacted_summary {
                 history_ctx.push_str(&format!("Previous summary:\n{sum}\n\n"));
@@ -1591,7 +1953,7 @@ impl Workbench {
             }
             conv.updated = "now".into();
             conv.updated_at = now_unix_secs();
-            conv.messages.push(ChatMessage { is_user: true, text: prompt.clone(), worked_label: None, thought: None, thought_open: false, timestamp: None, created_at: now_unix_secs(), tok_per_sec: None, changes: Vec::new(), changes_open: false });
+            conv.messages.push(ChatMessage { is_user: true, text: prompt.clone(), worked_label: None, thought: None, thought_open: false, timestamp: None, created_at: now_unix_secs(), tok_per_sec: None, changes: Vec::new(), changes_open: false, feedback: 0 });
         }
         save_conversations(&self.agent_chat.conversations);
         cx.notify();
@@ -1599,10 +1961,55 @@ impl Workbench {
         let cfgs = self.agent_chat.provider_configs.clone();
         let started = std::time::Instant::now();
         self.agent_chat.scroll_handle.scroll_to_bottom();
-        let auto_approve = self.agent_chat.mode_index == 0;
+        let permission_mode = self.agent_chat.mode_index;
         let is_orch = model.id == "orchestrator";
         let cancel_flag = self.agent_chat.cancel_flag.clone();
         cancel_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+        let approval_gate = self.agent_chat.approval_gate.clone();
+        approval_gate.cancel();
+        self.agent_chat.pending_approval = None;
+        self.agent_chat.elapsed_secs = 0;
+        let progress = std::sync::Arc::new(std::sync::Mutex::new(LiveAgentProgress {
+            status: self.agent_chat.activity_status.clone().unwrap_or_else(|| "Thinking...".into()),
+            tool_steps: Vec::new(),
+            plan_steps: Vec::new(),
+            streaming_text: String::new(),
+        }));
+        self.agent_chat.streaming_reply.clear();
+        let progress_tick = progress.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                let keep_going = this
+                    .update(cx, |wb, cx| {
+                        if !wb.agent_chat.sending || wb.agent_chat.request_gen != req_gen {
+                            return false;
+                        }
+                        wb.agent_chat.elapsed_secs = started.elapsed().as_secs();
+                        wb.agent_chat.pending_approval = wb.agent_chat.approval_gate.current();
+                        if let Ok(pg) = progress_tick.lock() {
+                            wb.agent_chat.activity_status = Some(pg.status.clone());
+                            if !pg.tool_steps.is_empty() {
+                                wb.agent_chat.activity_steps = pg.tool_steps.clone();
+                            }
+                            if !pg.plan_steps.is_empty() {
+                                wb.agent_chat.plan_steps = pg.plan_steps.clone();
+                            }
+                            if !pg.streaming_text.is_empty() && pg.streaming_text.len() > wb.agent_chat.streaming_reply.len() {
+                                wb.agent_chat.streaming_reply = pg.streaming_text.clone();
+                                wb.agent_chat.scroll_handle.scroll_to_bottom();
+                            }
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
         let planner_model = if is_orch {
             self.agent_chat.models.get(self.agent_chat.planner_model_idx).filter(|m| m.enabled && m.id != "orchestrator").cloned()
                 .or_else(|| self.agent_chat.models.iter().find(|m| m.enabled && m.id != "orchestrator").cloned())
@@ -1632,7 +2039,7 @@ impl Workbench {
                     } else {
                         (provider_name, model_id)
                     };
-                    run_agent_loop(exec_provider, &exec_id, &history_ctx, &expanded, &cfgs, auto_approve, &cancel_flag)
+                    run_agent_loop(exec_provider, &exec_id, &history_ctx, &expanded, &cfgs, permission_mode, &cancel_flag, &approval_gate, &progress)
                 })
                 .await;
             let _ = this.update(cx, |wb, cx| {
@@ -1643,9 +2050,27 @@ impl Workbench {
                     wb.agent_chat.plan_steps = new_steps;
                 }
                 wb.agent_chat.sending = false;
+                wb.agent_chat.pending_approval = None;
+                wb.agent_chat.approval_gate.cancel();
                 wb.agent_chat.activity_status = None;
-                let mut done_steps = std::mem::take(&mut wb.agent_chat.activity_steps);
-                done_steps.extend(tool_steps);
+                wb.agent_chat.streaming_reply.clear();
+                wb.agent_chat.activity_steps.clear();
+                let mut done_steps: Vec<String> = Vec::new();
+                for s in tool_steps {
+                    if let Some(last) = done_steps.last_mut() {
+                        if *last == s {
+                            *last = format!("{s} (x2)");
+                            continue;
+                        } else if let Some(prefix) = last.strip_prefix(&format!("{s} (x"))
+                            && let Some(num) = prefix.strip_suffix(')')
+                            && let Ok(n) = num.parse::<usize>()
+                        {
+                            *last = format!("{s} (x{})", n + 1);
+                            continue;
+                        }
+                    }
+                    done_steps.push(s);
+                }
                 let secs = started.elapsed().as_secs().max(1);
                 let worked = if secs < 60 {
                     format!("Worked for {secs}s")
@@ -1658,8 +2083,8 @@ impl Workbench {
                     Ok(reply) => {
                         let est = (reply.len() / 4).max(1) as u64;
                         let speed = (est / secs.max(1)).max(1) as u32;
-                        done_steps.push(format!("Generated response (~{} tokens, {} tok/s)", est, speed));
-                        (reply, Some(done_steps.join("\n")), worked, Some(speed))
+                        let st = (!done_steps.is_empty()).then(|| done_steps.join("\n"));
+                        (reply, st, worked, Some(speed))
                     }
                     Err(err) => {
                         done_steps.push(format!("Error: {err}"));
@@ -1678,10 +2103,17 @@ impl Workbench {
                         tok_per_sec: tps,
                         changes: file_changes,
                         changes_open: false,
+                        feedback: 0,
                     });
                 }
                 save_conversations(&wb.agent_chat.conversations);
                 wb.agent_chat.scroll_handle.scroll_to_bottom();
+                if !wb.agent_chat.queued_messages.is_empty() {
+                    let next = wb.agent_chat.queued_messages.remove(0);
+                    wb.agent_chat.input.set_value(next.clone());
+                    wb.agent_chat.draft = next;
+                    wb.send_gemini_prompt(cx);
+                }
                 cx.notify();
             });
         })
@@ -1733,7 +2165,10 @@ impl Workbench {
                     return;
                 }
                 wb.agent_chat.sending = false;
+                wb.agent_chat.pending_approval = None;
+                wb.agent_chat.approval_gate.cancel();
                 wb.agent_chat.activity_status = None;
+                wb.agent_chat.streaming_reply.clear();
                 wb.agent_chat.activity_steps.clear();
                 match result {
                     Ok(summary) => {
@@ -1751,6 +2186,7 @@ impl Workbench {
                                 tok_per_sec: None,
                                 changes: Vec::new(),
                                 changes_open: false,
+                                feedback: 0,
                             });
                         }
                         save_conversations(&wb.agent_chat.conversations);
@@ -1819,12 +2255,14 @@ impl Workbench {
         let is_focused = self.agent_chat.input_focus.is_focused(window);
         let bg_panel = self.color("sideBar.background");
         let bg_surface = self.color("editor.background");
+        let bg_elevated = rgba(0xffffff10);
         let bg_input = self.color("input.background");
         let bg_hover = self.color("list.hoverBackground");
         let border = self.color("sideBar.border");
         let border_input = self.color("input.border");
         let fg_primary = self.color("foreground");
         let fg_muted = self.color("descriptionForeground");
+        let fg_meta = rgba(0xffffff94);
         let btn_bg = self.color("button.background");
         let btn_fg = self.color("button.foreground");
 
@@ -1964,7 +2402,80 @@ impl Workbench {
             );
 
         let messages = self.agent_chat.conversations.get(active_conv_idx).map(|c| c.messages.clone()).unwrap_or_default();
-        let mut body = div().id("gemini-chat-scroll").flex_1().flex().flex_col().gap_3().px_3().py_3().overflow_y_scroll().track_scroll(&self.agent_chat.scroll_handle);
+        let max_y = f32::from(self.agent_chat.scroll_handle.max_offset().y);
+        let cur_y = (-f32::from(self.agent_chat.scroll_handle.offset().y)).clamp(0.0, max_y.max(0.0));
+        let view_h = f32::from(self.agent_chat.scroll_handle.bounds().size.height).max(1.0);
+        if !self.agent_chat.initial_scrolled && !messages.is_empty() && max_y > 0.0 {
+            self.agent_chat.scroll_handle.scroll_to_bottom();
+            self.agent_chat.initial_scrolled = true;
+        }
+        let sb_active = self.agent_chat.scrollbar_hovered || self.agent_chat.scrollbar_dragging;
+        let sb_origin_y = f32::from(self.agent_chat.scroll_handle.bounds().origin.y);
+        let sb_total_h = view_h + max_y;
+        let sb_thumb_h = (view_h * (view_h / sb_total_h.max(1.0))).clamp(24.0_f32.min(view_h), view_h);
+        let sb_track_h = (view_h - sb_thumb_h).max(0.0);
+        let scrollbar_thumb = (max_y > 1.0).then(|| {
+            let thumb_h = sb_thumb_h;
+            let track_h = sb_track_h;
+            let thumb_top = if max_y > 0.0 { (cur_y / max_y) * track_h } else { 0.0 };
+            let thumb_w = if sb_active { 8.0 } else { 5.0 };
+            let thumb_bg = if sb_active { rgba(0xffffff66) } else { rgba(0xffffff38) };
+            let origin_y = sb_origin_y;
+            div()
+                .id("gemini-scrollbar-track")
+                .absolute()
+                .right_0()
+                .top_0()
+                .bottom_0()
+                .w(px(14.))
+                .cursor_pointer()
+                .on_hover(cx.listener(|wb, hovered: &bool, _, cx| {
+                    wb.agent_chat.scrollbar_hovered = *hovered;
+                    cx.notify();
+                }))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |wb, event: &gpui::MouseDownEvent, _, cx| {
+                    wb.agent_chat.scrollbar_dragging = true;
+                    let rel_y = (f32::from(event.position.y) - origin_y - thumb_h * 0.5).clamp(0.0, track_h.max(1.0));
+                    let target_y = if track_h > 0.0 { (rel_y / track_h) * max_y } else { 0.0 };
+                    wb.agent_chat.scroll_handle.set_offset(gpui::point(px(0.), px(-target_y)));
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .absolute()
+                        .right(px(2.))
+                        .top(px(thumb_top))
+                        .w(px(thumb_w))
+                        .h(px(thumb_h))
+                        .rounded(px(4.))
+                        .bg(thumb_bg),
+                )
+        });
+        let scroll_bottom_btn = (max_y > 20.0 && (max_y - cur_y) > 40.0).then(|| {
+            div()
+                .id("gemini-scroll-bottom")
+                .absolute()
+                .right(px(14.))
+                .bottom(px(12.))
+                .w(px(28.))
+                .h(px(28.))
+                .rounded(px(14.))
+                .bg(bg_surface)
+                .border_1()
+                .border_color(border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(move |s| s.bg(bg_hover))
+                .on_click(cx.listener(|wb, _, _, cx| {
+                    wb.agent_chat.scroll_handle.scroll_to_bottom();
+                    cx.notify();
+                }))
+                .child(self.icon("arrow-down", 14., 14., fg_primary))
+        });
+        let mut body = div().id("gemini-chat-scroll").flex_1().flex().flex_col().gap(px(18.)).px_4().py_4().overflow_y_scroll().track_scroll(&self.agent_chat.scroll_handle);
         if messages.is_empty() {
             body = body.child(
                 div()
@@ -1981,16 +2492,17 @@ impl Workbench {
         } else {
             self.text_selection.begin(MARKDOWN_TEXTS);
             let md_style = MarkdownStyle {
-                font_size: 12.5,
-                line_height: 17.,
+                font_size: 13.0,
+                line_height: 21.5,
                 foreground: rgba(COL_TEXT).into(),
                 link_foreground: rgba(COL_FILE).into(),
                 action_handler: Some(Self::open_agent_chat_link),
                 code_foreground: Some(rgba(COL_DIR).into()),
-                code_background: Some(bg_surface),
+                code_background: Some(rgba(0xffffff0f).into()),
                 selectable: true,
                 code_font: None,
             };
+            let code_md_style = MarkdownStyle { font_size: 12.0, line_height: 18.0, ..md_style };
             for (idx, msg) in messages.iter().enumerate() {
                 if msg.is_user {
                     let blocks = crate::markdown::parse(&crate::markdown::MarkdownString {
@@ -2003,12 +2515,12 @@ impl Workbench {
                     body = body.child(
                         div().flex().justify_end().w_full().min_w_0().child(
                             div()
-                                .max_w_full()
+                                .max_w(gpui::relative(0.85))
                                 .min_w_0()
-                                .px_3()
-                                .py_2()
-                                .rounded(px(10.))
-                                .bg(bg_surface)
+                                .px(px(13.))
+                                .py(px(9.))
+                                .rounded(px(12.))
+                                .bg(bg_elevated)
                                 .border_1()
                                 .border_color(border)
                                 .cursor_text()
@@ -2019,7 +2531,7 @@ impl Workbench {
                         ),
                     );
                 } else {
-                    let mut card = div().flex().flex_col().gap_2().w_full();
+                    let mut card = div().flex().flex_col().gap(px(10.)).w_full();
                     if let Some(worked) = &msg.worked_label {
                         let open = msg.thought_open;
                         let chevron = if open { "chevron-down" } else { "chevron-right" };
@@ -2040,23 +2552,19 @@ impl Workbench {
                                         cx.notify();
                                     }
                                 }))
-                                .child(div().flex().items_center().gap_1().text_size(px(11.5)).text_color(fg_muted).child(worked.clone()).child(self.icon(chevron, 12., 12., fg_muted)))
+                                .child(div().flex().items_center().gap_1().text_size(px(11.5)).text_color(fg_meta).child(worked.clone()).child(self.icon(chevron, 12., 12., fg_meta)))
                                 .when(open, |el| {
-                                    let text = msg.thought.as_deref().unwrap_or("Completed response");
+                                    let Some(text) = msg.thought.as_deref() else { return el };
                                     let mut box_el = div()
-                                        .pl_2()
-                                        .ml_1()
-                                        .mt_0p5()
-                                        .border_l_2()
-                                        .border_color(border)
+                                        .pl_3()
+                                        .pt_0p5()
                                         .flex()
                                         .flex_col()
-                                        .gap_0p5()
+                                        .gap_1()
                                         .text_size(px(11.5))
-                                        .text_color(rgba(COL_THOUGHT))
-                                        .italic();
+                                        .text_color(fg_meta);
                                     for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                                        box_el = box_el.child(div().child(format!("- {line}")));
+                                        box_el = box_el.child(div().child(line.to_string()));
                                     }
                                     el.child(box_el)
                                 }),
@@ -2069,7 +2577,7 @@ impl Workbench {
                                 let blocks = crate::markdown::parse(&crate::markdown::MarkdownString {
                                     value: &linked,
                                     is_trusted: &Value::Bool(false),
-                                    support_theme_icons: false,
+                                    support_theme_icons: true,
                                     support_html: false,
                                 });
                                 let asst_md = self.markdown_blocks(&format!("ai-asst-{idx}-t-{b_idx}"), &blocks, md_style, "", cx);
@@ -2083,7 +2591,7 @@ impl Workbench {
                                     support_theme_icons: false,
                                     support_html: false,
                                 });
-                                let code_md = self.markdown_blocks(&format!("ai-asst-{idx}-c-{b_idx}"), &blocks, md_style, "", cx);
+                                let code_md = self.markdown_blocks(&format!("ai-asst-{idx}-c-{b_idx}"), &blocks, code_md_style, "", cx);
                                 let copy_top = content.clone();
                                 let copy_bottom = content.clone();
                                 let show_bottom = content.lines().count() > 6;
@@ -2248,7 +2756,7 @@ impl Workbench {
                                                     let uri = if norm.starts_with('/') { format!("file://{norm}") } else { format!("file:///{norm}") };
                                                     wb.open_agent_chat_link(&uri, window, cx);
                                                 }))
-                                                .child(div().text_size(px(11.5)).text_color(rgba(0x4DAAFCFF)).child(name))
+                                                .child(div().text_size(px(11.5)).text_color(rgba(COL_FILE)).child(name))
                                                 .child(div().text_size(px(11.)).text_color(rgba(0x3FB950FF)).child(format!("+{}", ch.added)))
                                                 .child(div().text_size(px(11.)).text_color(rgba(0xF85149FF)).child(format!("-{}", ch.removed))),
                                         )
@@ -2281,12 +2789,57 @@ impl Workbench {
                         }
                         card = card.child(diff_card);
                     }
+                    let fb = msg.feedback;
                     card = card.child(
                         div()
                             .flex()
                             .items_center()
-                            .justify_between()
+                            .gap_1()
                             .pt_1()
+                            .child(
+                                div()
+                                    .id(("gemini-copy-msg", idx))
+                                    .p_1()
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(bg_hover))
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(copy_msg_text.clone()));
+                                    }))
+                                    .child(self.icon("copy", 13., 13., fg_meta)),
+                            )
+                            .child(
+                                div()
+                                    .id(("gemini-fb-good", idx))
+                                    .p_1()
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(bg_hover))
+                                    .on_click(cx.listener(move |wb, _, _, cx| {
+                                        if let Some(m) = wb.agent_chat.conversations.get_mut(active_conv_idx).and_then(|c| c.messages.get_mut(idx)) {
+                                            m.feedback = if m.feedback == 1 { 0 } else { 1 };
+                                        }
+                                        save_conversations(&wb.agent_chat.conversations);
+                                        cx.notify();
+                                    }))
+                                    .child(self.icon("thumbsup", 13., 13., if fb == 1 { rgba(0x3FB950FF) } else { fg_meta })),
+                            )
+                            .child(
+                                div()
+                                    .id(("gemini-fb-bad", idx))
+                                    .p_1()
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(bg_hover))
+                                    .on_click(cx.listener(move |wb, _, _, cx| {
+                                        if let Some(m) = wb.agent_chat.conversations.get_mut(active_conv_idx).and_then(|c| c.messages.get_mut(idx)) {
+                                            m.feedback = if m.feedback == -1 { 0 } else { -1 };
+                                        }
+                                        save_conversations(&wb.agent_chat.conversations);
+                                        cx.notify();
+                                    }))
+                                    .child(self.icon("thumbsdown", 13., 13., if fb == -1 { rgba(0xF85149FF) } else { fg_meta })),
+                            )
                             .child({
                                 let ts = if msg.created_at > 0 { format_relative_time(msg.created_at) } else { msg.timestamp.clone().unwrap_or_default() };
                                 let label = if self.agent_chat.show_tok_per_sec && let Some(tps) = msg.tok_per_sec {
@@ -2294,39 +2847,20 @@ impl Workbench {
                                 } else {
                                     ts
                                 };
-                                div().text_size(px(10.5)).text_color(fg_muted).child(label)
-                            })
-                            .child(
-                                div()
-                                    .id(("gemini-copy-msg", idx))
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded(px(4.))
-                                    .text_size(px(10.5))
-                                    .text_color(fg_muted)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(bg_hover).text_color(fg_primary))
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(copy_msg_text.clone()));
-                                    }))
-                                    .child("Copy"),
-                            ),
+                                div().ml_1().text_size(px(11.5)).text_color(fg_meta).child(label)
+                            }),
                     );
                     body = body.child(card);
                 }
             }
             if self.agent_chat.sending {
-                let status_text = self.agent_chat.activity_status.clone().unwrap_or_else(|| "Working...".into());
+                let status_text = self.agent_chat.activity_status.clone().unwrap_or_else(|| "Working".into());
+                let elapsed = self.agent_chat.elapsed_secs;
                 let mut act_card = div()
                     .flex()
                     .flex_col()
-                    .gap_1p5()
-                    .px_2p5()
-                    .py_2()
-                    .rounded(px(8.))
-                    .bg(bg_surface)
-                    .border_1()
-                    .border_color(border)
+                    .gap_1()
+                    .py_1()
                     .child(
                         div()
                             .flex()
@@ -2339,9 +2873,10 @@ impl Workbench {
                                     .items_center()
                                     .gap_2()
                                     .text_size(px(12.))
-                                    .text_color(fg_primary)
-                                    .child(self.icon("loading", 14., 14., fg_muted))
-                                    .child(status_text),
+                                    .text_color(fg_meta)
+                                    .child(status_text)
+                                    .when(elapsed > 0, |el| el.child(format!("{elapsed}s")))
+                                    .child(self.icon("chevron-right", 12., 12., fg_meta)),
                             )
                             .child(
                                 div()
@@ -2411,10 +2946,10 @@ impl Workbench {
                             ),
                     );
                 for (label, status) in &self.agent_chat.plan_steps {
-                    let (mark, col) = match *status {
-                        2 => ("[x]", rgba(0x3FB950FF)),
-                        1 => ("[~]", rgba(0x4DAAFCFF)),
-                        _ => ("[ ]", fg_muted),
+                    let (icon_name, col) = match *status {
+                        2 => ("pass", fg_muted),
+                        1 => ("loading", fg_primary),
+                        _ => ("circle-large-outline", fg_muted),
                     };
                     steps_card = steps_card.child(
                         div()
@@ -2422,11 +2957,138 @@ impl Workbench {
                             .items_center()
                             .gap_2()
                             .text_size(px(11.5))
-                            .child(div().text_color(col).flex_shrink_0().child(mark))
+                            .child(self.icon(icon_name, 14., 14., col))
                             .child(div().text_color(if *status == 2 { fg_muted } else { fg_primary }).child(label.clone())),
                     );
                 }
                 body = body.child(steps_card);
+            }
+            if !self.agent_chat.queued_messages.is_empty() {
+                let q_count = self.agent_chat.queued_messages.len();
+                let q_collapsed = self.agent_chat.queue_collapsed;
+                let q_chev = if q_collapsed { "chevron-right" } else { "chevron-down" };
+                let q_status = self.agent_chat.activity_status.clone().unwrap_or_else(|| "Waiting on current task...".into());
+                let mut q_card = div()
+                    .w_full()
+                    .mt_2()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(10.))
+                    .bg(bg_surface)
+                    .border_1()
+                    .border_color(border)
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .id("gemini-queue-header")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|wb, _, _, cx| {
+                                wb.agent_chat.queue_collapsed = !wb.agent_chat.queue_collapsed;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .min_w_0()
+                                    .child(div().text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(fg_primary).child("Queued Messages"))
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(99.))
+                                            .bg(bg_hover)
+                                            .text_size(px(10.))
+                                            .text_color(fg_primary)
+                                            .child(q_count.to_string()),
+                                    )
+                                    .child(div().text_size(px(11.)).text_color(fg_muted).truncate().child(q_status)),
+                            )
+                            .child(self.icon(q_chev, 12., 12., fg_muted)),
+                    );
+                if !q_collapsed {
+                    for (q_idx, q_text) in self.agent_chat.queued_messages.iter().enumerate() {
+                        q_card = q_card.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .pt_1()
+                                .border_t_1()
+                                .border_color(border)
+                                .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(fg_primary).truncate().child(q_text.clone()))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .flex_shrink_0()
+                                        .child(
+                                            div()
+                                                .id(("gemini-queue-send", q_idx))
+                                                .p_1()
+                                                .rounded(px(4.))
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(bg_hover))
+                                                .on_click(cx.listener(move |wb, _, _, cx| {
+                                                    if q_idx < wb.agent_chat.queued_messages.len() {
+                                                        let msg = wb.agent_chat.queued_messages.remove(q_idx);
+                                                        wb.agent_chat.request_gen = wb.agent_chat.request_gen.wrapping_add(1);
+                                                        wb.agent_chat.cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                                                        wb.agent_chat.sending = false;
+                                                        wb.agent_chat.activity_status = None;
+                                                        wb.agent_chat.activity_steps.clear();
+                                                        wb.agent_chat.input.set_value(msg.clone());
+                                                        wb.agent_chat.draft = msg;
+                                                        wb.send_gemini_prompt(cx);
+                                                    }
+                                                }))
+                                                .child(self.icon("arrow-right", 12., 12., fg_primary)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("gemini-queue-edit", q_idx))
+                                                .p_1()
+                                                .rounded(px(4.))
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(bg_hover))
+                                                .on_click(cx.listener(move |wb, _, _, cx| {
+                                                    if q_idx < wb.agent_chat.queued_messages.len() {
+                                                        let msg = wb.agent_chat.queued_messages.remove(q_idx);
+                                                        wb.agent_chat.input.set_value(msg.clone());
+                                                        wb.agent_chat.draft = msg;
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(self.icon("edit", 12., 12., fg_muted)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("gemini-queue-del", q_idx))
+                                                .p_1()
+                                                .rounded(px(4.))
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(bg_hover))
+                                                .on_click(cx.listener(move |wb, _, _, cx| {
+                                                    if q_idx < wb.agent_chat.queued_messages.len() {
+                                                        wb.agent_chat.queued_messages.remove(q_idx);
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(self.icon("trash", 12., 12., fg_muted)),
+                                        ),
+                                ),
+                        );
+                    }
+                }
+                body = body.child(q_card);
             }
         }
 
@@ -2604,18 +3266,159 @@ impl Workbench {
                         .child(self.icon("close", 11., 11., fg_muted)),
                 )
         });
+        let approval_card = self.agent_chat.pending_approval.clone().map(|req| {
+            let short_detail: String = if req.detail.len() > 160 {
+                format!("{}...", req.detail.chars().take(157).collect::<String>())
+            } else {
+                req.detail.clone()
+            };
+            div()
+                .id("gemini-approval-card")
+                .mb_2()
+                .p_2p5()
+                .rounded(px(10.))
+                .bg(bg_surface)
+                .border_1()
+                .border_color(rgba(0xE2C08D88))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(self.icon("shield", 14., 14., rgba(0xE2C08DFF)))
+                        .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(fg_primary).child("Permission Required"))
+                        .child(div().text_size(px(11.5)).text_color(fg_muted).child(req.title.clone())),
+                )
+                .child(
+                    div()
+                        .px_2()
+                        .py_1p5()
+                        .rounded(px(6.))
+                        .bg(rgba(0x00000033))
+                        .text_size(px(11.5))
+                        .text_color(fg_muted)
+                        .child(short_detail),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("gemini-approve-once")
+                                .px_2p5()
+                                .py_1()
+                                .rounded(px(6.))
+                                .bg(rgba(0x238636ff))
+                                .text_size(px(11.5))
+                                .text_color(rgba(0xffffffff))
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .on_click(cx.listener(|wb, _, _, cx| {
+                                    wb.agent_chat.approval_gate.respond(ApprovalDecision::AllowOnce);
+                                    wb.agent_chat.pending_approval = None;
+                                    cx.notify();
+                                }))
+                                .child("Allow"),
+                        )
+                        .child(
+                            div()
+                                .id("gemini-approve-turbo")
+                                .px_2p5()
+                                .py_1()
+                                .rounded(px(6.))
+                                .bg(bg_elevated)
+                                .border_1()
+                                .border_color(border)
+                                .text_size(px(11.5))
+                                .text_color(fg_primary)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(bg_hover))
+                                .on_click(cx.listener(|wb, _, _, cx| {
+                                    wb.agent_chat.mode_index = 2;
+                                    wb.agent_chat.approval_gate.respond(ApprovalDecision::AlwaysTurbo);
+                                    wb.agent_chat.pending_approval = None;
+                                    cx.notify();
+                                }))
+                                .child("Always (Turbo)"),
+                        )
+                        .child(
+                            div()
+                                .id("gemini-approve-deny")
+                                .px_2p5()
+                                .py_1()
+                                .rounded(px(6.))
+                                .bg(bg_elevated)
+                                .border_1()
+                                .border_color(rgba(0xf8514966))
+                                .text_size(px(11.5))
+                                .text_color(rgba(0xf85149ff))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(0xf8514922)))
+                                .on_click(cx.listener(|wb, _, _, cx| {
+                                    wb.agent_chat.approval_gate.respond(ApprovalDecision::Deny);
+                                    wb.agent_chat.pending_approval = None;
+                                    cx.notify();
+                                }))
+                                .child("Deny"),
+                        ),
+                )
+        });
         let footer = div().px_3().pb_3().pt_1().on_mouse_down(MouseButton::Left, cx.listener(|wb, _, window, cx| {
             let fh = wb.agent_chat.input_focus.clone();
             window.focus(&fh, cx);
             cx.stop_propagation();
             cx.notify();
-        })).children(selection_bar).child(
+        })).children(approval_card).children(selection_bar).child(
             div()
                 .p_2p5()
                 .rounded(px(12.))
-                .bg(bg_input)
+                .bg(bg_elevated)
                 .border_1()
                 .border_color(if is_focused { rgba(0x4d9effff) } else { border_input })
+                .drag_over::<gpui::ExternalPaths>(|style, _, _, _| {
+                    style.border_color(rgba(0x6C8AE4FF))
+                })
+                .drag_over::<super::explorer_actions::DraggedItems>(|style, _, _, _| {
+                    style.border_color(rgba(0x6C8AE4FF))
+                })
+                .on_drop(cx.listener(|wb, paths: &gpui::ExternalPaths, window, cx| {
+                    let mut snippet = String::new();
+                    for p in paths.paths() {
+                        if p.is_dir() {
+                            snippet.push_str(&format!("@folder:{} ", p.display()));
+                        } else {
+                            snippet.push_str(&format!("@file:{} ", p.display()));
+                        }
+                    }
+                    if !snippet.is_empty() {
+                        wb.agent_chat.input.insert(None, &snippet);
+                        wb.agent_chat.draft = wb.agent_chat.input.value.clone();
+                        window.focus(&wb.agent_chat.input_focus, cx);
+                        cx.notify();
+                    }
+                }))
+                .on_drop(cx.listener(|wb, items: &super::explorer_actions::DraggedItems, window, cx| {
+                    let mut snippet = String::new();
+                    for p in &items.paths {
+                        if p.is_dir() {
+                            snippet.push_str(&format!("@folder:{} ", p.display()));
+                        } else {
+                            snippet.push_str(&format!("@file:{} ", p.display()));
+                        }
+                    }
+                    if !snippet.is_empty() {
+                        wb.agent_chat.input.insert(None, &snippet);
+                        wb.agent_chat.draft = wb.agent_chat.input.value.clone();
+                        window.focus(&wb.agent_chat.input_focus, cx);
+                        cx.notify();
+                    }
+                }))
                 .flex()
                 .flex_col()
                 .gap_2p5()
@@ -2815,7 +3618,13 @@ impl Workbench {
                                         .on_click(cx.listener(|wb, _, _, cx| {
                                             wb.agent_chat.mode_menu_open = !wb.agent_chat.mode_menu_open;
                                             wb.agent_chat.model_menu_open = false;
+                                            wb.agent_chat.effort_menu_open = false;
                                             cx.notify();
+                                        }))
+                                        .child(self.icon("shield", 13., 13., match self.agent_chat.mode_index {
+                                            2 => rgba(0x3FB950FF),
+                                            1 => rgba(0xE2C08DFF),
+                                            _ => fg_muted,
                                         }))
                                         .child(mode_label)
                                         .child(self.icon("chevron-down", 12., 12., fg_muted)),
@@ -3715,15 +4524,15 @@ impl Workbench {
                 .absolute()
                 .left(px(12.))
                 .right(px(12.))
-                .bottom(px(94.))
+                .top(px(48.))
                 .px_2p5()
                 .py_1p5()
                 .rounded(px(6.))
-                .bg(bg_surface)
+                .bg(rgba(0x1e1e1ef5))
                 .border_1()
-                .border_color(border)
+                .border_color(rgba(0x4DAAFC88))
                 .text_size(px(11.))
-                .text_color(fg_primary)
+                .text_color(rgba(0xE2C08DFF))
                 .overflow_hidden()
                 .child(p)
         });
@@ -4063,10 +4872,12 @@ impl Workbench {
                 }
                 if key == "escape" {
                     wb.agent_chat.model_menu_open = false;
+                    wb.agent_chat.effort_menu_open = false;
                     wb.agent_chat.mode_menu_open = false;
                     wb.agent_chat.context_menu_open = false;
                     wb.agent_chat.sidebar_open = false;
                     wb.agent_chat.account_open = false;
+                    wb.agent_chat.settings_open = false;
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -4074,19 +4885,69 @@ impl Workbench {
             .children(backdrop)
             .child(header)
             .child(context_bar)
-            .child(self.text_selection_root(
-                MARKDOWN_TEXTS,
+            .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .flex()
                     .flex_col()
-                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                        window.blur(cx);
-                    })
-                    .child(body),
-                cx,
-            ))
+                    .on_mouse_move(cx.listener(move |wb, event: &gpui::MouseMoveEvent, _, cx| {
+                        if wb.agent_chat.scrollbar_dragging && max_y > 1.0 {
+                            let rel_y = (f32::from(event.position.y) - sb_origin_y - sb_thumb_h * 0.5).clamp(0.0, sb_track_h.max(1.0));
+                            let target_y = if sb_track_h > 0.0 { (rel_y / sb_track_h) * max_y } else { 0.0 };
+                            wb.agent_chat.scroll_handle.set_offset(gpui::point(px(0.), px(-target_y)));
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|wb, _, _, cx| {
+                        if wb.agent_chat.scrollbar_dragging {
+                            wb.agent_chat.scrollbar_dragging = false;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(|wb, _, _, cx| {
+                        if wb.agent_chat.scrollbar_dragging {
+                            wb.agent_chat.scrollbar_dragging = false;
+                            cx.notify();
+                        }
+                    }))
+                    .child(self.text_selection_root(
+                        MARKDOWN_TEXTS,
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .on_mouse_down(MouseButton::Left, cx.listener(|wb, _, window, cx| {
+                                window.blur(cx);
+                                let had_open = wb.agent_chat.model_menu_open
+                                    || wb.agent_chat.effort_menu_open
+                                    || wb.agent_chat.mode_menu_open
+                                    || wb.agent_chat.context_menu_open
+                                    || wb.agent_chat.sidebar_open
+                                    || wb.agent_chat.search_open
+                                    || wb.agent_chat.account_open
+                                    || wb.agent_chat.settings_open;
+                                if had_open {
+                                    wb.agent_chat.model_menu_open = false;
+                                    wb.agent_chat.effort_menu_open = false;
+                                    wb.agent_chat.mode_menu_open = false;
+                                    wb.agent_chat.context_menu_open = false;
+                                    wb.agent_chat.sidebar_open = false;
+                                    wb.agent_chat.search_open = false;
+                                    wb.agent_chat.account_open = false;
+                                    wb.agent_chat.settings_open = false;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(body),
+                        cx,
+                    ))
+                    .children(scrollbar_thumb)
+                    .children(scroll_bottom_btn),
+            )
             .child(footer)
             .children(conv_sidebar)
             .children(search_popup)

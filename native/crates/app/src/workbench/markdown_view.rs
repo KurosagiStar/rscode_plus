@@ -301,7 +301,28 @@ impl Workbench {
         let button = self.markdown_link_button.clone();
         let tip_ranges = ranges.clone();
         let tip_targets = targets.clone();
+        let hover_ranges = ranges.clone();
+        let hover_targets = targets.clone();
+        let hover_wb = workbench.clone();
         let text = InteractiveText::new(id.to_owned(), text)
+            .on_hover(move |idx, _event, _window, cx| {
+                let next = idx.and_then(|i| {
+                    let pos = hover_ranges.iter().position(|r| r.contains(&i))?;
+                    let raw = &hover_targets[pos];
+                    let label = if let Some(rest) = raw.strip_prefix("file:///").or_else(|| raw.strip_prefix("file://")) {
+                        rest.replace("%20", " ").replace('/', "\\")
+                    } else {
+                        raw.clone()
+                    };
+                    Some(label)
+                });
+                let _ = hover_wb.update(cx, |wb, cx| {
+                    if wb.agent_chat.hovered_file_path != next {
+                        wb.agent_chat.hovered_file_path = next;
+                        cx.notify();
+                    }
+                });
+            })
             .on_click(ranges, move |index, window, cx| {
                 let target = targets[index].clone();
                 let middle = button.get() == MouseButton::Middle;
