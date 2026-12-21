@@ -1356,6 +1356,21 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                 .log_err();
         }
         let scale_factor = self.0.state.scale_factor.get();
+        thread_local! {
+            static LAST_PENDING: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+        }
+        let now = std::time::Instant::now();
+        let should_dispatch = LAST_PENDING.with(|last| {
+            if last.get().map_or(true, |prev| now.duration_since(prev) >= std::time::Duration::from_millis(33)) {
+                last.set(Some(now));
+                true
+            } else {
+                false
+            }
+        });
+        if !should_dispatch {
+            return Ok(());
+        }
         let input = PlatformInput::FileDrop(FileDropEvent::Pending {
             position: logical_point(
                 cursor_position.x as f32,

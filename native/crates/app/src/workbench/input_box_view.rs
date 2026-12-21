@@ -42,6 +42,9 @@ pub enum InputId {
     ScmInput,
     ExtensionsSearch,
     AiChat,
+    AiChatRename,
+    AiChatProviderKey,
+    AiChatProviderUrl,
     SettingsSearch,
     SettingsValue,
     SettingsListKey,
@@ -365,6 +368,9 @@ impl Workbench {
             InputId::ScmInput => &self.scm.input_view,
             InputId::ExtensionsSearch => &self.extensions_viewlet.search_view,
             InputId::AiChat => &self.agent_chat.input_view,
+            InputId::AiChatRename => &self.agent_chat.rename_view,
+            InputId::AiChatProviderKey => &self.agent_chat.provider_key_view,
+            InputId::AiChatProviderUrl => &self.agent_chat.provider_url_view,
             InputId::SettingsSearch => &self.settings_editor.search_view,
             InputId::SettingsValue => &self.settings_editor.value_view,
             InputId::ProfileName => &self.user_data_profiles.editor.name_view,
@@ -406,6 +412,9 @@ impl Workbench {
             InputId::ScmInput => &mut self.scm.input_view,
             InputId::ExtensionsSearch => &mut self.extensions_viewlet.search_view,
             InputId::AiChat => &mut self.agent_chat.input_view,
+            InputId::AiChatRename => &mut self.agent_chat.rename_view,
+            InputId::AiChatProviderKey => &mut self.agent_chat.provider_key_view,
+            InputId::AiChatProviderUrl => &mut self.agent_chat.provider_url_view,
             InputId::SettingsSearch => &mut self.settings_editor.search_view,
             InputId::SettingsValue => &mut self.settings_editor.value_view,
             InputId::ProfileName => &mut self.user_data_profiles.editor.name_view,
@@ -453,6 +462,9 @@ impl Workbench {
             InputId::ScmInput => &self.scm.input_focus,
             InputId::ExtensionsSearch => &self.extensions_viewlet.search_focus,
             InputId::AiChat => &self.agent_chat.input_focus,
+            InputId::AiChatRename => &self.agent_chat.rename_focus,
+            InputId::AiChatProviderKey => &self.agent_chat.provider_key_focus,
+            InputId::AiChatProviderUrl => &self.agent_chat.provider_url_focus,
             InputId::SettingsSearch => &self.settings_editor.search_focus,
             InputId::SettingsValue => &self.settings_editor.value_focus,
             InputId::ProfileName => self.user_data_profiles.editor.name_focus.as_ref().unwrap_or(&self.settings_editor.value_focus),
@@ -494,6 +506,9 @@ impl Workbench {
             InputId::ScmInput => Some(&self.scm.input),
             InputId::ExtensionsSearch => Some(&self.extensions_viewlet.search),
             InputId::AiChat => Some(&self.agent_chat.input),
+            InputId::AiChatRename => Some(&self.agent_chat.rename_box),
+            InputId::AiChatProviderKey => Some(&self.agent_chat.provider_key_box),
+            InputId::AiChatProviderUrl => Some(&self.agent_chat.provider_url_box),
             InputId::SettingsSearch => Some(&self.settings_editor.search),
             InputId::SettingsValue => self.settings_editor.value.as_ref().map(|(_, input)| input),
             InputId::ProfileName => Some(&self.user_data_profiles.editor.name),
@@ -604,6 +619,23 @@ impl Workbench {
             InputId::AiChat => {
                 edit(&mut self.agent_chat.input);
                 self.agent_chat.draft = self.agent_chat.input.value.clone();
+                cx.notify();
+                Outcome::done()
+            }
+            InputId::AiChatRename => {
+                edit(&mut self.agent_chat.rename_box);
+                cx.notify();
+                Outcome::done()
+            }
+            InputId::AiChatProviderKey => {
+                edit(&mut self.agent_chat.provider_key_box);
+                self.agent_chat.provider_key_input = self.agent_chat.provider_key_box.value.clone();
+                cx.notify();
+                Outcome::done()
+            }
+            InputId::AiChatProviderUrl => {
+                edit(&mut self.agent_chat.provider_url_box);
+                self.agent_chat.provider_url_input = self.agent_chat.provider_url_box.value.clone();
                 cx.notify();
                 Outcome::done()
             }
@@ -1066,6 +1098,9 @@ impl Workbench {
                 InputId::ScmInput => "scm-input-text".into(),
                 InputId::ExtensionsSearch => "extensions-search-text".into(),
                 InputId::AiChat => "ai-chat-input-text".into(),
+            InputId::AiChatRename => "ai-chat-rename-text".into(),
+            InputId::AiChatProviderKey => "ai-chat-prov-key-text".into(),
+            InputId::AiChatProviderUrl => "ai-chat-prov-url-text".into(),
                 InputId::SettingsSearch => "settings-search-text".into(),
                 InputId::SettingsValue => "settings-value-text".into(),
                 InputId::ProfileName => "profile-name-text".into(),

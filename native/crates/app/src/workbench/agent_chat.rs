@@ -19,7 +19,6 @@ fn hidden_cmd(program: &str) -> Command {
 
 const COL_DIR: u32 = 0xE2C08DFF;
 const COL_FILE: u32 = 0x6C8AE4FF;
-const COL_THOUGHT: u32 = 0x8B949EFF;
 const COL_TEXT: u32 = 0xE4E4E7FF;
 
 use gpui::prelude::*;
@@ -35,6 +34,12 @@ use crate::input_box::InputBox;
 
 const GEMINI_ICON_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons/gemini.png");
 const CLAUDE_ICON_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons/claude.svg");
+const OPENAI_ICON_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons/openai.svg");
+const DEEPSEEK_ICON_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons/deepseek.svg");
+const OPENROUTER_ICON_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons/openrouter.svg");
+const GROQ_ICON_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons/groq.svg");
+const XAI_ICON_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons/xai.svg");
+const OLLAMA_ICON_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons/ollama.svg");
 
 const MODES: [(&str, &str); 3] = [
     ("Request Review", "Run commands in sandbox; ask before sensitive operations."),
@@ -62,7 +67,7 @@ const SLASH_COMMANDS: [(&str, &str); 14] = [
 ];
 
 #[derive(Clone)]
-pub(super) struct ModelEntry {
+pub(crate) struct ModelEntry {
     pub id: String,
     pub name: String,
     pub brand: &'static str,
@@ -162,7 +167,7 @@ pub(crate) struct FileChange {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub(super) struct ChatMessage {
+pub(crate) struct ChatMessage {
     pub is_user: bool,
     pub text: String,
     pub worked_label: Option<String>,
@@ -182,7 +187,7 @@ pub(super) struct ChatMessage {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub(super) struct Conversation {
+pub(crate) struct Conversation {
     pub title: String,
     pub folder: String,
     pub pinned: bool,
@@ -197,7 +202,7 @@ pub(super) struct Conversation {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(super) struct ProviderConfig {
+pub(crate) struct ProviderConfig {
     #[serde(default)]
     pub api_key: String,
     #[serde(default)]
@@ -252,6 +257,14 @@ fn resolve_url(id: &str, default_url: &str, configs: &HashMap<String, ProviderCo
     default_url.to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_mode() -> usize {
+    2
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct AiPrefs {
     #[serde(default)]
@@ -260,6 +273,24 @@ struct AiPrefs {
     model_id: String,
     #[serde(default)]
     tier_index: usize,
+    #[serde(default = "default_mode")]
+    mode_index: usize,
+    #[serde(default = "default_true")]
+    show_tok_per_sec: bool,
+    #[serde(default = "default_true")]
+    memory_enabled: bool,
+    #[serde(default = "default_true")]
+    auto_compact: bool,
+    #[serde(default = "default_true")]
+    notify_on_complete: bool,
+    #[serde(default = "default_true")]
+    notify_on_approval: bool,
+    #[serde(default = "default_true")]
+    include_active_file: bool,
+    #[serde(default)]
+    include_workspace_tree: bool,
+    #[serde(default = "default_true")]
+    rules_enabled: bool,
 }
 
 fn prefs_path() -> Option<PathBuf> {
@@ -274,7 +305,20 @@ fn load_ai_prefs() -> AiPrefs {
     {
         return prefs;
     }
-    AiPrefs { provider: String::new(), model_id: String::new(), tier_index: 1 }
+    AiPrefs {
+        provider: String::new(),
+        model_id: String::new(),
+        tier_index: 1,
+        mode_index: 2,
+        show_tok_per_sec: true,
+        memory_enabled: true,
+        auto_compact: true,
+        notify_on_complete: true,
+        notify_on_approval: true,
+        include_active_file: true,
+        include_workspace_tree: false,
+        rules_enabled: true,
+    }
 }
 
 fn save_ai_prefs(prefs: &AiPrefs) {
@@ -290,6 +334,7 @@ fn save_ai_prefs(prefs: &AiPrefs) {
 
 #[derive(Clone)]
 pub(crate) struct ApprovalRequest {
+    #[allow(dead_code)]
     pub tool_name: String,
     pub title: String,
     pub detail: String,
@@ -384,6 +429,14 @@ pub(crate) struct AgentChatState {
     pub context_menu_open: bool,
     pub sidebar_open: bool,
     pub search_open: bool,
+    pub conv_menu_open: bool,
+    pub conv_menu_target: Option<usize>,
+    pub renaming_title: bool,
+    pub renaming_conv: Option<usize>,
+    pub renaming_in_sidebar: bool,
+    pub rename_box: InputBox,
+    pub rename_view: InputView,
+    pub rename_focus: FocusHandle,
     pub account_open: bool,
     pub selected_provider: Option<&'static str>,
     pub provider_configs: HashMap<String, ProviderConfig>,
@@ -395,6 +448,12 @@ pub(crate) struct AgentChatState {
     pub provider_field_focus: u8,
     pub provider_key_input: String,
     pub provider_url_input: String,
+    pub provider_key_box: InputBox,
+    pub provider_key_view: InputView,
+    pub provider_key_focus: FocusHandle,
+    pub provider_url_box: InputBox,
+    pub provider_url_view: InputView,
+    pub provider_url_focus: FocusHandle,
     pub search_query: String,
     pub hovered_model: Option<usize>,
     pub hovered_file_path: Option<String>,
@@ -415,8 +474,17 @@ pub(crate) struct AgentChatState {
     pub scrollbar_hovered: bool,
     pub scrollbar_dragging: bool,
     pub settings_open: bool,
+    pub settings_tab: u8,
     pub show_tok_per_sec: bool,
     pub memory_enabled: bool,
+    pub auto_compact: bool,
+    pub notify_on_complete: bool,
+    pub notify_on_approval: bool,
+    pub include_active_file: bool,
+    pub include_workspace_tree: bool,
+    pub rules_enabled: bool,
+    #[allow(dead_code)]
+    pub show_all_messages: bool,
     pub quoted_text: Option<String>,
     pub prompt_history: Vec<String>,
     pub history_cursor: Option<usize>,
@@ -463,6 +531,22 @@ fn save_conversations(list: &[Conversation]) {
 }
 
 impl AgentChatState {
+    pub(crate) fn persist_prefs(&self) {
+        save_ai_prefs(&AiPrefs {
+            provider: self.selected_provider.unwrap_or("").to_string(),
+            model_id: self.saved_model_id.clone(),
+            tier_index: self.saved_tier,
+            mode_index: self.mode_index,
+            show_tok_per_sec: self.show_tok_per_sec,
+            memory_enabled: self.memory_enabled,
+            auto_compact: self.auto_compact,
+            notify_on_complete: self.notify_on_complete,
+            notify_on_approval: self.notify_on_approval,
+            include_active_file: self.include_active_file,
+            include_workspace_tree: self.include_workspace_tree,
+            rules_enabled: self.rules_enabled,
+        });
+    }
     pub(super) fn new(cx: &mut Context<Workbench>) -> Self {
         let models = fallback_models();
         let tiers = Vec::new();
@@ -476,13 +560,21 @@ impl AgentChatState {
             models,
             models_status: "Select a provider in Account to load models".into(),
             model_index: 0,
-            mode_index: 2,
+            mode_index: prefs.mode_index.min(MODES.len().saturating_sub(1)),
             model_menu_open: false,
             effort_menu_open: false,
             mode_menu_open: false,
             context_menu_open: false,
             sidebar_open: false,
             search_open: false,
+            conv_menu_open: false,
+            conv_menu_target: None,
+            renaming_title: false,
+            renaming_conv: None,
+            renaming_in_sidebar: false,
+            rename_box: InputBox::default(),
+            rename_view: InputView::default(),
+            rename_focus: cx.focus_handle().tab_stop(true),
             account_open: false,
             selected_provider,
             provider_configs: load_provider_configs(),
@@ -494,6 +586,12 @@ impl AgentChatState {
             provider_field_focus: 0,
             provider_key_input: String::new(),
             provider_url_input: String::new(),
+            provider_key_box: InputBox::default(),
+            provider_key_view: InputView::default(),
+            provider_key_focus: cx.focus_handle().tab_stop(true),
+            provider_url_box: InputBox::default(),
+            provider_url_view: InputView::default(),
+            provider_url_focus: cx.focus_handle().tab_stop(true),
             search_query: String::new(),
             hovered_model: None,
             hovered_file_path: None,
@@ -514,8 +612,16 @@ impl AgentChatState {
             scrollbar_hovered: false,
             scrollbar_dragging: false,
             settings_open: false,
-            show_tok_per_sec: true,
-            memory_enabled: true,
+            settings_tab: 0,
+            show_tok_per_sec: prefs.show_tok_per_sec,
+            memory_enabled: prefs.memory_enabled,
+            auto_compact: prefs.auto_compact,
+            notify_on_complete: prefs.notify_on_complete,
+            notify_on_approval: prefs.notify_on_approval,
+            include_active_file: prefs.include_active_file,
+            include_workspace_tree: prefs.include_workspace_tree,
+            rules_enabled: prefs.rules_enabled,
+            show_all_messages: false,
             quoted_text: None,
             prompt_history: Vec::new(),
             history_cursor: None,
@@ -1080,6 +1186,23 @@ fn extract_tag<'a>(reply: &'a str, tag: &str) -> Option<&'a str> {
 }
 
 fn parse_tool_call(reply: &str) -> Option<(String, Value)> {
+    if let Some(open) = reply.find("<mcp_call ")
+        && let Some(gt) = reply[open..].find('>')
+        && let Some(close) = reply[open + gt + 1..].find("</mcp_call>")
+    {
+        let attrs = &reply[open + 10..open + gt];
+        let body = reply[open + gt + 1..open + gt + 1 + close].trim();
+        let attr = |key: &str| {
+            let needle = format!("{key}=\"");
+            let start = attrs.find(&needle)? + needle.len();
+            let end = attrs[start..].find('"')?;
+            Some(attrs[start..start + end].to_string())
+        };
+        if let (Some(server), Some(tool)) = (attr("server"), attr("tool")) {
+            let parsed_args = serde_json::from_str::<Value>(body).unwrap_or_else(|_| json!({}));
+            return Some(("mcp_call".into(), json!({ "server": server, "tool": tool, "args": parsed_args })));
+        }
+    }
     if let Some(body) = extract_tag(reply, "list_dir") {
         return Some(("list_dir".into(), json!({ "path": body })));
     }
@@ -1512,6 +1635,54 @@ fn execute_agent_tool(
             let body = if tail.trim().is_empty() { format!("Status: {status}\n(no output yet)") } else { format!("Status: {status}\n\n{tail}") };
             (body, format!("Read bg #{id}"))
         }
+        "mcp_call" => {
+            let server = args.get("server").and_then(|v| v.as_str()).unwrap_or("");
+            let tool = args.get("tool").and_then(|v| v.as_str()).unwrap_or("");
+            let tool_args = args.get("args").cloned().unwrap_or_else(|| json!({}));
+            let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else {
+                return ("Error: home dir not found".into(), format!("MCP {server}.{tool} failed"));
+            };
+            let mcp_path = PathBuf::from(home).join(".rscode").join("mcp.json");
+            let Ok(raw) = std::fs::read_to_string(&mcp_path) else {
+                return ("Error: ~/.rscode/mcp.json not found".into(), format!("MCP {server}.{tool} failed"));
+            };
+            let Ok(cfg) = serde_json::from_str::<Value>(&raw) else {
+                return ("Error: invalid JSON in ~/.rscode/mcp.json".into(), format!("MCP {server}.{tool} failed"));
+            };
+            let Some(srv) = cfg.get("mcpServers").and_then(|m| m.get(server)) else {
+                return (format!("Error: MCP server '{server}' not found in mcp.json"), format!("MCP {server} missing"));
+            };
+            let cmd = srv.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            let cmd_args: Vec<String> = srv
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            if cmd.is_empty() {
+                return (format!("Error: MCP server '{server}' has no command"), format!("MCP {server} invalid"));
+            }
+            let mut proc_cmd = hidden_cmd(cmd);
+            proc_cmd.args(&cmd_args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+            let Ok(mut child) = proc_cmd.spawn() else {
+                return (format!("Error: failed to spawn MCP server '{server}' ({cmd})"), format!("MCP {server} spawn failed"));
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                let init_req = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"rscode","version":"1.0"}}});
+                let call_req = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":tool_args}});
+                let _ = writeln!(stdin, "{init_req}");
+                let _ = writeln!(stdin, "{call_req}");
+            }
+            match child.wait_with_output() {
+                Ok(out) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let snippet: String = stdout.chars().take(8_000).collect();
+                    let body = if snippet.trim().is_empty() { String::from_utf8_lossy(&out.stderr).chars().take(4_000).collect() } else { snippet };
+                    (if body.trim().is_empty() { "(no output)".into() } else { body }, format!("MCP {server}.{tool}"))
+                }
+                Err(e) => (format!("Error running MCP '{server}': {e}"), format!("MCP {server}.{tool} failed")),
+            }
+        }
         "kill_bg" => {
             let raw = args.get("id").and_then(|v| v.as_str()).unwrap_or("").trim().trim_start_matches('#');
             let Ok(id) = raw.parse::<u32>() else {
@@ -1921,6 +2092,39 @@ impl Workbench {
         {
             history_ctx.push_str(&format!("Project memory:\n{}\n\n", mem.trim()));
         }
+        if self.agent_chat.rules_enabled
+            && let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+            && let Ok(rules) = std::fs::read_to_string(PathBuf::from(home).join(".rscode").join("rules.md"))
+            && !rules.trim().is_empty()
+        {
+            history_ctx.push_str(&format!("Custom user rules:\n{}\n\n", rules.trim()));
+        }
+        if self.agent_chat.include_active_file
+            && let Some(active_path) = self.editors.active().map(|e| e.document().path.clone())
+        {
+            history_ctx.push_str(&format!("Active editor file: {}\n\n", active_path.display()));
+        }
+        if self.agent_chat.include_workspace_tree
+            && let Ok(cwd) = std::env::current_dir()
+            && let Ok(rd) = std::fs::read_dir(&cwd)
+        {
+            let mut entries: Vec<String> = rd
+                .filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if matches!(name.as_str(), ".git" | "target" | "node_modules") {
+                        None
+                    } else {
+                        Some(name)
+                    }
+                })
+                .take(40)
+                .collect();
+            entries.sort();
+            if !entries.is_empty() {
+                history_ctx.push_str(&format!("Workspace top-level entries ({}):\n{}\n\n", cwd.display(), entries.join(", ")));
+            }
+        }
         if let Some(conv) = self.agent_chat.conversations.get(conv_idx) {
             if let Some(sum) = &conv.compacted_summary {
                 history_ctx.push_str(&format!("Previous summary:\n{sum}\n\n"));
@@ -1985,22 +2189,40 @@ impl Workbench {
                         if !wb.agent_chat.sending || wb.agent_chat.request_gen != req_gen {
                             return false;
                         }
-                        wb.agent_chat.elapsed_secs = started.elapsed().as_secs();
-                        wb.agent_chat.pending_approval = wb.agent_chat.approval_gate.current();
+                        let new_secs = started.elapsed().as_secs();
+                        let mut changed = new_secs != wb.agent_chat.elapsed_secs;
+                        wb.agent_chat.elapsed_secs = new_secs;
+                        let had_approval = wb.agent_chat.pending_approval.is_some();
+                        let next_approval = wb.agent_chat.approval_gate.current();
+                        if next_approval.is_some() != had_approval {
+                            changed = true;
+                        }
+                        wb.agent_chat.pending_approval = next_approval;
+                        if !had_approval && wb.agent_chat.pending_approval.is_some() && wb.agent_chat.notify_on_approval {
+                            wb.agent_chat.scroll_handle.scroll_to_bottom();
+                        }
                         if let Ok(pg) = progress_tick.lock() {
-                            wb.agent_chat.activity_status = Some(pg.status.clone());
-                            if !pg.tool_steps.is_empty() {
-                                wb.agent_chat.activity_steps = pg.tool_steps.clone();
+                            if wb.agent_chat.activity_status.as_deref() != Some(pg.status.as_str()) {
+                                wb.agent_chat.activity_status = Some(pg.status.clone());
+                                changed = true;
                             }
-                            if !pg.plan_steps.is_empty() {
+                            if !pg.tool_steps.is_empty() && pg.tool_steps.len() != wb.agent_chat.activity_steps.len() {
+                                wb.agent_chat.activity_steps = pg.tool_steps.clone();
+                                changed = true;
+                            }
+                            if !pg.plan_steps.is_empty() && pg.plan_steps != wb.agent_chat.plan_steps {
                                 wb.agent_chat.plan_steps = pg.plan_steps.clone();
+                                changed = true;
                             }
                             if !pg.streaming_text.is_empty() && pg.streaming_text.len() > wb.agent_chat.streaming_reply.len() {
                                 wb.agent_chat.streaming_reply = pg.streaming_text.clone();
                                 wb.agent_chat.scroll_handle.scroll_to_bottom();
+                                changed = true;
                             }
                         }
-                        cx.notify();
+                        if changed {
+                            cx.notify();
+                        }
                         true
                     })
                     .unwrap_or(false);
@@ -2107,7 +2329,24 @@ impl Workbench {
                     });
                 }
                 save_conversations(&wb.agent_chat.conversations);
-                wb.agent_chat.scroll_handle.scroll_to_bottom();
+                if wb.agent_chat.notify_on_complete {
+                    wb.agent_chat.scroll_handle.scroll_to_bottom();
+                }
+                if wb.agent_chat.auto_compact {
+                    let ctx_limit = wb.agent_chat.models.get(wb.agent_chat.model_index).map(|m| m.context_limit as usize).unwrap_or(0);
+                    if ctx_limit > 0 {
+                        let used_tokens: usize = wb.agent_chat.conversations.get(conv_idx)
+                            .map(|c| {
+                                let start = c.compacted_up_to.min(c.messages.len());
+                                let sum_len = c.compacted_summary.as_ref().map_or(0, |s| s.len());
+                                (sum_len + c.messages[start..].iter().map(|m| m.text.len()).sum::<usize>()) / 4
+                            })
+                            .unwrap_or(0);
+                        if used_tokens * 100 >= ctx_limit * 85 {
+                            wb.compact_conversation(cx);
+                        }
+                    }
+                }
                 if !wb.agent_chat.queued_messages.is_empty() {
                     let next = wb.agent_chat.queued_messages.remove(0);
                     wb.agent_chat.input.set_value(next.clone());
@@ -2202,6 +2441,1125 @@ impl Workbench {
         .detach();
     }
 
+    fn provider_icon(&self, id: &str, size: f32) -> gpui::AnyElement {
+        match id {
+            "gemini" => img(PathBuf::from(GEMINI_ICON_PATH)).size(px(size)).flex_shrink_0().into_any_element(),
+            "anthropic" | "claude" => svg().external_path(CLAUDE_ICON_PATH).size(px(size)).flex_shrink_0().text_color(rgba(0xd97757ff)).into_any_element(),
+            "openai" => svg().external_path(OPENAI_ICON_PATH).size(px(size)).flex_shrink_0().text_color(rgba(0x10a37fff)).into_any_element(),
+            "deepseek" => svg().external_path(DEEPSEEK_ICON_PATH).size(px(size)).flex_shrink_0().text_color(rgba(0x4d6bfeff)).into_any_element(),
+            "openrouter" => svg().external_path(OPENROUTER_ICON_PATH).size(px(size)).flex_shrink_0().text_color(rgba(0x9b72cbff)).into_any_element(),
+            "groq" => svg().external_path(GROQ_ICON_PATH).size(px(size)).flex_shrink_0().text_color(rgba(0xf55036ff)).into_any_element(),
+            "xai" => svg().external_path(XAI_ICON_PATH).size(px(size)).flex_shrink_0().text_color(rgba(0xe4e4e7ff)).into_any_element(),
+            "ollama" => svg().external_path(OLLAMA_ICON_PATH).size(px(size)).flex_shrink_0().text_color(rgba(0xe4e4e7ff)).into_any_element(),
+            "custom" => self.icon("server", size, size, rgba(0x6c8ae4ff)).into_any_element(),
+            _ => self.icon("plug", size, size, rgba(0x8b949eff)).into_any_element(),
+        }
+    }
+
+    pub(super) fn agent_chat_providers_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if !self.agent_chat.account_open {
+            return None;
+        }
+        let bg_surface = self.theme.color("editorWidget.background").unwrap_or(self.color("sideBar.background"));
+        let bg_elevated = self.theme.color("input.background").unwrap_or(rgba(0x2a2d2eff));
+        let bg_hover = self.theme.color("list.hoverBackground").unwrap_or(rgba(0xffffff14));
+        let border = self.theme.color("editorWidget.border").unwrap_or(rgba(0xffffff1f));
+        let fg_primary = self.color("foreground");
+        let fg_muted = self.theme.color("descriptionForeground").unwrap_or(rgba(0xffffff8c));
+        let btn_bg = self.theme.color("button.background").unwrap_or(self.color("focusBorder"));
+        let btn_fg = self.theme.color("button.foreground").unwrap_or(rgba(0xffffffff));
+        let accent = self.theme.color("focusBorder").unwrap_or(btn_bg);
+        let active_tab = self.agent_chat.settings_tab;
+
+        let providers: [(&str, &str, &str, &str, &str); 9] = [
+            ("gemini", "Gemini", "GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta", "Google Gemini models via AI Studio API."),
+            ("anthropic", "Anthropic", "ANTHROPIC_API_KEY", "https://api.anthropic.com/v1", "Claude Sonnet, Opus, and Haiku models."),
+            ("openai", "OpenAI", "OPENAI_API_KEY", "https://api.openai.com/v1", "GPT-4o, o3, and Codex models."),
+            ("deepseek", "DeepSeek", "DEEPSEEK_API_KEY", "https://api.deepseek.com/v1", "DeepSeek V3, R1, and Flash models."),
+            ("openrouter", "OpenRouter", "OPENROUTER_API_KEY", "https://openrouter.ai/api/v1", "Unified gateway to 200+ models."),
+            ("groq", "Groq", "GROQ_API_KEY", "https://api.groq.com/openai/v1", "Ultra-fast LPU inference for open models."),
+            ("xai", "xAI (Grok)", "XAI_API_KEY", "https://api.x.ai/v1", "Grok models from xAI."),
+            ("ollama", "Ollama", "OLLAMA_API_KEY", "http://localhost:11434/v1", "Local models running on your machine."),
+            ("custom", "Custom", "CUSTOM_API_KEY", "http://localhost:8000/v1", "Any OpenAI-compatible API endpoint."),
+        ];
+
+        let mut connected = Vec::new();
+        let mut available = Vec::new();
+        for p in providers {
+            let cfg = self.agent_chat.provider_configs.get(p.0);
+            let is_connected = cfg.is_some_and(|c| !c.disabled && (!c.api_key.is_empty() || (p.0 == "ollama" && !c.base_url.is_empty())))
+                || (cfg.map_or(true, |c| !c.disabled) && std::env::var(p.2).is_ok_and(|v| !v.trim().is_empty()));
+            if is_connected {
+                connected.push(p);
+            } else {
+                available.push(p);
+            }
+        }
+
+        let selected_provider = self.agent_chat.selected_provider;
+        let mut body = div()
+            .id("providers-modal-body")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_5();
+
+        let mut conn_section = div().flex().flex_col().gap_2p5().child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(fg_primary).child("Connected Providers"))
+                .child(div().px_1p5().py(px(1.)).rounded(px(8.)).bg(rgba(0x3fb95022)).text_size(px(10.5)).text_color(rgba(0x3fb950ff)).child(format!("{}", connected.len()))),
+        );
+        if connected.is_empty() {
+            conn_section = conn_section.child(
+                div()
+                    .p_3()
+                    .rounded(px(8.))
+                    .bg(rgba(0xffffff06))
+                    .border_1()
+                    .border_color(border)
+                    .text_size(px(12.))
+                    .text_color(fg_muted)
+                    .child("No providers connected yet. Connect one below to start chatting."),
+            );
+        } else {
+            for (id, name, _env_key, default_url, desc) in &connected {
+                let id_s = *id;
+                let url_s = *default_url;
+                let is_active = selected_provider == Some(id_s);
+                let existing_key = self.agent_chat.provider_configs.get(id_s).map(|c| c.api_key.clone()).unwrap_or_default();
+                let existing_url = self.agent_chat.provider_configs.get(id_s).map(|c| c.base_url.clone()).filter(|u| !u.is_empty()).unwrap_or_else(|| url_s.to_string());
+                conn_section = conn_section.child(
+                    div()
+                        .rounded(px(10.))
+                        .bg(bg_elevated)
+                        .border_1()
+                        .border_color(if is_active { rgba(0x3fb95066) } else { border })
+                        .p_3()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .min_w_0()
+                                .child(self.provider_icon(id_s, 20.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(fg_primary).child(*name))
+                                                .child(div().px_1p5().py(px(1.)).rounded(px(6.)).bg(rgba(0x3fb95022)).text_size(px(10.)).text_color(rgba(0x3fb950ff)).child("Connected"))
+                                                .when(is_active, |el| {
+                                                    el.child(div().px_1p5().py(px(1.)).rounded(px(6.)).bg(rgba(0x6c8ae422)).text_size(px(10.)).text_color(rgba(0x6c8ae4ff)).child("Active"))
+                                                }),
+                                        )
+                                        .child(div().text_size(px(11.5)).text_color(fg_muted).child(*desc)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .flex_shrink_0()
+                                .when(!is_active, |row| {
+                                    row.child(
+                                        div()
+                                            .id(gpui::SharedString::from(format!("prov-use-{id_s}")))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded(px(6.))
+                                            .bg(btn_bg)
+                                            .text_size(px(11.5))
+                                            .text_color(btn_fg)
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.9))
+                                            .on_click(cx.listener(move |wb, _, _, cx| {
+                                                wb.agent_chat.selected_provider = Some(id_s);
+                                                wb.agent_chat.account_open = false;
+                                                wb.agent_chat.editing_provider = None;
+                                                wb.agent_chat.models_status = format!("Querying {id_s}...");
+                                                wb.agent_chat.models.clear();
+                                                cx.notify();
+                                            }))
+                                            .child("Use"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id(gpui::SharedString::from(format!("prov-cfg-{id_s}")))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(6.))
+                                        .bg(rgba(0xffffff0f))
+                                        .border_1()
+                                        .border_color(border)
+                                        .text_size(px(11.5))
+                                        .text_color(fg_primary)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(bg_hover))
+                                        .on_click(cx.listener(move |wb, _, window, cx| {
+                                            wb.agent_chat.editing_provider = Some(id_s);
+                                            wb.agent_chat.provider_key_input = existing_key.clone();
+                                            wb.agent_chat.provider_key_box.set_value(existing_key.clone());
+                                            wb.agent_chat.provider_url_input = existing_url.clone();
+                                            wb.agent_chat.provider_url_box.set_value(existing_url.clone());
+                                            wb.agent_chat.provider_field_focus = if id_s == "ollama" { 1 } else { 0 };
+                                            if id_s == "ollama" {
+                                                window.focus(&wb.agent_chat.provider_url_focus, cx);
+                                            } else {
+                                                window.focus(&wb.agent_chat.provider_key_focus, cx);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child("Configure"),
+                                )
+                                .child(
+                                    div()
+                                        .id(gpui::SharedString::from(format!("prov-disc-{id_s}")))
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(6.))
+                                        .bg(rgba(0xf8514918))
+                                        .border_1()
+                                        .border_color(rgba(0xf8514944))
+                                        .text_size(px(11.5))
+                                        .text_color(rgba(0xf85149ff))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgba(0xf8514933)))
+                                        .on_click(cx.listener(move |wb, _, _, cx| {
+                                            wb.agent_chat.provider_configs.insert(id_s.to_string(), ProviderConfig { api_key: String::new(), base_url: String::new(), disabled: true });
+                                            save_provider_configs(&wb.agent_chat.provider_configs);
+                                            if wb.agent_chat.selected_provider == Some(id_s) {
+                                                wb.agent_chat.selected_provider = None;
+                                                wb.agent_chat.models.clear();
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child("Disconnect"),
+                                ),
+                        ),
+                );
+            }
+        }
+        body = body.child(conn_section);
+
+        let mut avail_section = div().flex().flex_col().gap_2p5().child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(fg_primary).child("Available Providers"))
+                .child(div().px_1p5().py(px(1.)).rounded(px(8.)).bg(rgba(0xffffff12)).text_size(px(10.5)).text_color(fg_muted).child(format!("{}", available.len()))),
+        );
+        for chunk in available.chunks(2) {
+            let mut row = div().flex().gap_2p5().w_full();
+            for (id, name, _env_key, default_url, desc) in chunk {
+                let id_s = *id;
+                let url_s = *default_url;
+                let existing_key = self.agent_chat.provider_configs.get(id_s).map(|c| c.api_key.clone()).unwrap_or_default();
+                let existing_url = self.agent_chat.provider_configs.get(id_s).map(|c| c.base_url.clone()).filter(|u| !u.is_empty()).unwrap_or_else(|| url_s.to_string());
+                row = row.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .rounded(px(10.))
+                        .bg(bg_elevated)
+                        .border_1()
+                        .border_color(border)
+                        .p_3()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .min_w_0()
+                                        .child(self.provider_icon(id_s, 18.))
+                                        .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(fg_primary).child(*name)),
+                                )
+                                .child(
+                                    div()
+                                        .id(gpui::SharedString::from(format!("prov-conn-{id_s}")))
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded(px(6.))
+                                        .bg(btn_bg)
+                                        .text_size(px(11.5))
+                                        .text_color(btn_fg)
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.9))
+                                        .on_click(cx.listener(move |wb, _, window, cx| {
+                                            wb.agent_chat.editing_provider = Some(id_s);
+                                            wb.agent_chat.provider_key_input = existing_key.clone();
+                                            wb.agent_chat.provider_key_box.set_value(existing_key.clone());
+                                            wb.agent_chat.provider_url_input = existing_url.clone();
+                                            wb.agent_chat.provider_url_box.set_value(existing_url.clone());
+                                            wb.agent_chat.provider_field_focus = if id_s == "ollama" { 1 } else { 0 };
+                                            if id_s == "ollama" {
+                                                window.focus(&wb.agent_chat.provider_url_focus, cx);
+                                            } else {
+                                                window.focus(&wb.agent_chat.provider_key_focus, cx);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child("Connect"),
+                                ),
+                        )
+                        .child(div().text_size(px(11.5)).text_color(fg_muted).child(*desc)),
+                );
+            }
+            if chunk.len() == 1 {
+                row = row.child(div().flex_1());
+            }
+            avail_section = avail_section.child(row);
+        }
+        body = body.child(avail_section);
+
+        let connect_dialog = self.agent_chat.editing_provider.map(|edit_id| {
+            let (_, label, _, default_url, _) = providers.iter().copied().find(|(id, _, _, _, _)| *id == edit_id).unwrap_or(("gemini", "Gemini", "GEMINI_API_KEY", "", ""));
+            let show_key = edit_id != "ollama";
+            let show_url = edit_id == "ollama" || edit_id == "custom";
+            let focus_field = self.agent_chat.provider_field_focus;
+            let key_val = self.agent_chat.provider_key_input.clone();
+            let key_display = if key_val.is_empty() {
+                "API key".to_string()
+            } else {
+                format!("{} ({} chars)", "•".repeat(key_val.len().min(16)), key_val.len())
+            };
+            let url_display = if self.agent_chat.provider_url_input.is_empty() {
+                default_url.to_string()
+            } else {
+                self.agent_chat.provider_url_input.clone()
+            };
+            div()
+                .id("providers-connect-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x00000099))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(MouseButton::Left, cx.listener(|wb, _, _, cx| {
+                    wb.agent_chat.editing_provider = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("providers-connect-dialog")
+                        .w(px(460.))
+                        .rounded(px(12.))
+                        .bg(bg_surface)
+                        .border_1()
+                        .border_color(border)
+                        .p_5()
+                        .flex()
+                        .flex_col()
+                        .gap_3p5()
+                        .on_mouse_down(MouseButton::Left, cx.listener(|wb, _, window, cx| {
+                            if let Some(fh) = wb.agent_chat.focus.clone() {
+                                window.focus(&fh, cx);
+                            }
+                            cx.stop_propagation();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .child(self.provider_icon(edit_id, 20.))
+                                        .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(fg_primary).child(format!("Connect {label}"))),
+                                )
+                                .child(
+                                    div()
+                                        .id("prov-connect-close")
+                                        .p_1()
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(bg_hover))
+                                        .on_click(cx.listener(|wb, _, _, cx| {
+                                            wb.agent_chat.editing_provider = None;
+                                            cx.notify();
+                                        }))
+                                        .child(self.icon("close", 14., 14., fg_muted)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(fg_muted)
+                                .child(if edit_id == "ollama" {
+                                    "Enter your local Ollama endpoint URL to use Ollama models in RSCode.".to_string()
+                                } else {
+                                    format!("Enter your {label} API key to connect your account and use {label} models in RSCode.")
+                                }),
+                        )
+                        .when(show_key, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(fg_primary).child(format!("{label} API key")))
+                                    .child(
+                                        div()
+                                            .id("prov-key-field")
+                                            .w_full()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded(px(6.))
+                                            .bg(bg_elevated)
+                                            .border_1()
+                                            .border_color(if focus_field == 0 { rgba(0x6c8ae4ff) } else { border })
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .text_size(px(12.5))
+                                            .text_color(if key_val.is_empty() { fg_muted } else { fg_primary })
+                                            .cursor_text()
+                                            .on_mouse_down(MouseButton::Left, cx.listener(|wb, _, window, cx| {
+                                                wb.agent_chat.provider_field_focus = 0;
+                                                window.focus(&wb.agent_chat.provider_key_focus, cx);
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div().flex_1().min_w_0().child(self.input_text(
+                                                    InputId::AiChatProviderKey,
+                                                    InputLook {
+                                                        password: true,
+                                                        placeholder: Some("API key".into()),
+                                                        focused: self.agent_chat.provider_key_focus.is_focused(window),
+                                                    },
+                                                    cx,
+                                                )),
+                                            )
+                                            .when(!key_val.is_empty(), |row| {
+                                                row.child(
+                                                    div()
+                                                        .id("prov-key-clear")
+                                                        .p_0p5()
+                                                        .rounded(px(4.))
+                                                        .cursor_pointer()
+                                                        .hover(move |s| s.bg(bg_hover))
+                                                        .on_mouse_down(MouseButton::Left, cx.listener(|wb, _, window, cx| {
+                                                            wb.agent_chat.provider_key_input.clear();
+                                                            wb.agent_chat.provider_key_box.set_value(String::new());
+                                                            wb.agent_chat.provider_field_focus = 0;
+                                                            window.focus(&wb.agent_chat.provider_key_focus, cx);
+                                                            cx.stop_propagation();
+                                                            cx.notify();
+                                                        }))
+                                                        .child(self.icon("close", 12., 12., fg_muted)),
+                                                )
+                                            }),
+                                    ),
+                            )
+                        })
+                        .when(show_url, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(fg_primary).child("Base URL"))
+                                    .child(
+                                        div()
+                                            .id("prov-url-field")
+                                            .w_full()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded(px(6.))
+                                            .bg(bg_elevated)
+                                            .border_1()
+                                            .border_color(if focus_field == 1 { rgba(0x6c8ae4ff) } else { border })
+                                            .text_size(px(12.5))
+                                            .text_color(if self.agent_chat.provider_url_input.is_empty() { fg_muted } else { fg_primary })
+                                            .cursor_text()
+                                            .on_mouse_down(MouseButton::Left, cx.listener(|wb, _, window, cx| {
+                                                wb.agent_chat.provider_field_focus = 1;
+                                                if let Some(fh) = wb.agent_chat.focus.clone() {
+                                                    window.focus(&fh, cx);
+                                                }
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            }))
+                                            .child(url_display),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .pt_1()
+                                .child(div().text_size(px(11.)).text_color(fg_muted).child("Saved locally in ~/.rscode/providers.json"))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .id("prov-connect-back")
+                                                .px_3()
+                                                .py_1p5()
+                                                .rounded(px(6.))
+                                                .text_size(px(12.))
+                                                .text_color(fg_primary)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(bg_hover))
+                                                .on_click(cx.listener(|wb, _, _, cx| {
+                                                    wb.agent_chat.editing_provider = None;
+                                                    cx.notify();
+                                                }))
+                                                .child("Back"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("prov-connect-submit")
+                                                .px_3p5()
+                                                .py_1p5()
+                                                .rounded(px(6.))
+                                                .bg(btn_bg)
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(btn_fg)
+                                                .cursor_pointer()
+                                                .hover(|s| s.opacity(0.9))
+                                                .on_click(cx.listener(move |wb, _, _, cx| {
+                                                    let cfg = ProviderConfig {
+                                                        api_key: wb.agent_chat.provider_key_input.trim().to_string(),
+                                                        base_url: wb.agent_chat.provider_url_input.trim().to_string(),
+                                                        disabled: false,
+                                                    };
+                                                    wb.agent_chat.provider_configs.insert(edit_id.to_string(), cfg);
+                                                    save_provider_configs(&wb.agent_chat.provider_configs);
+                                                    wb.agent_chat.selected_provider = Some(edit_id);
+                                                    wb.agent_chat.editing_provider = None;
+                                                    wb.agent_chat.account_open = false;
+                                                    wb.agent_chat.models_status = format!("Querying {edit_id}...");
+                                                    wb.agent_chat.models.clear();
+                                                    cx.notify();
+                                                }))
+                                                .child("Submit"),
+                                        ),
+                                ),
+                        ),
+                )
+        });
+
+        let focus_handle = self.agent_chat.focus.clone().unwrap_or_else(|| {
+            let fh = cx.focus_handle();
+            self.agent_chat.focus = Some(fh.clone());
+            fh
+        });
+        let _ = window;
+
+        let mode_index = self.agent_chat.mode_index;
+        let show_tok_per_sec = self.agent_chat.show_tok_per_sec;
+        let notify_on_complete = self.agent_chat.notify_on_complete;
+        let notify_on_approval = self.agent_chat.notify_on_approval;
+        let auto_compact = self.agent_chat.auto_compact;
+        let memory_enabled = self.agent_chat.memory_enabled;
+        let include_active_file = self.agent_chat.include_active_file;
+        let include_workspace_tree = self.agent_chat.include_workspace_tree;
+
+        let toggle_row = |id: &'static str, title: &'static str, desc: &'static str, on: bool, on_click: Box<dyn Fn(&mut Workbench, &mut Context<Workbench>)>| {
+            div()
+                .rounded(px(10.))
+                .bg(bg_elevated)
+                .border_1()
+                .border_color(border)
+                .p_3()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .min_w_0()
+                        .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(fg_primary).child(title))
+                        .child(div().text_size(px(11.5)).text_color(fg_muted).child(desc)),
+                )
+                .child(
+                    div()
+                        .id(id)
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(6.))
+                        .bg(if on { btn_bg } else { rgba(0xffffff12) })
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if on { btn_fg } else { fg_muted })
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .on_click(cx.listener(move |wb, _, _, cx| {
+                            on_click(wb, cx);
+                            wb.agent_chat.persist_prefs();
+                            cx.notify();
+                        }))
+                        .child(if on { "ON" } else { "OFF" }),
+                )
+        };
+
+        let content_pane = match active_tab {
+            1 => {
+                let mut pane = div()
+                    .id("settings-auto-approve-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(fg_primary).child("Auto-Approve & Permissions"))
+                    .child(div().text_size(px(12.)).text_color(fg_muted).child("Control when the agent asks for permission before running commands or editing files."));
+                for (idx, (label, desc)) in MODES.iter().enumerate() {
+                    let selected = idx == mode_index;
+                    pane = pane.child(
+                        div()
+                            .id(gpui::SharedString::from(format!("settings-mode-{idx}")))
+                            .rounded(px(10.))
+                            .bg(bg_elevated)
+                            .border_1()
+                            .border_color(if selected { accent } else { border })
+                            .p_3()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(bg_hover))
+                            .on_click(cx.listener(move |wb, _, _, cx| {
+                                wb.agent_chat.mode_index = idx;
+                                wb.agent_chat.persist_prefs();
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .child(self.icon("shield", 16., 16., if selected { accent } else { fg_muted }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(fg_primary).child(*label))
+                                            .child(div().text_size(px(11.5)).text_color(fg_muted).child(*desc)),
+                                    ),
+                            )
+                            .when(selected, |el| {
+                                el.child(div().px_2().py(px(2.)).rounded(px(6.)).bg(btn_bg).text_size(px(10.5)).text_color(btn_fg).child("Active"))
+                            }),
+                    );
+                }
+                pane.into_any_element()
+            }
+            2 => div()
+                .id("settings-notifications-body")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_5()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(fg_primary).child("Notifications & Telemetry"))
+                .child(div().text_size(px(12.)).text_color(fg_muted).child("Configure completion alerts and response metadata."))
+                .child(toggle_row(
+                    "toggle-tok-speed",
+                    "Show token speed (tok/s)",
+                    "Display estimated tokens per second in the footer of agent responses.",
+                    show_tok_per_sec,
+                    Box::new(|wb, _| wb.agent_chat.show_tok_per_sec = !wb.agent_chat.show_tok_per_sec),
+                ))
+                .child(toggle_row(
+                    "toggle-notify-complete",
+                    "Notify when task finishes",
+                    "Show an indicator when a long-running agent task completes.",
+                    notify_on_complete,
+                    Box::new(|wb, _| wb.agent_chat.notify_on_complete = !wb.agent_chat.notify_on_complete),
+                ))
+                .child(toggle_row(
+                    "toggle-notify-approval",
+                    "Alert on permission requests",
+                    "Highlight the chat when the agent pauses for Allow / Deny approval.",
+                    notify_on_approval,
+                    Box::new(|wb, _| wb.agent_chat.notify_on_approval = !wb.agent_chat.notify_on_approval),
+                ))
+                .into_any_element(),
+            3 => div()
+                .id("settings-context-body")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_5()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(fg_primary).child("Context & Memory"))
+                .child(div().text_size(px(12.)).text_color(fg_muted).child("Manage context window compaction and workspace context injection."))
+                .child(toggle_row(
+                    "toggle-auto-compact",
+                    "Auto-compaction",
+                    "Automatically compact conversation history when context usage exceeds 85%.",
+                    auto_compact,
+                    Box::new(|wb, _| wb.agent_chat.auto_compact = !wb.agent_chat.auto_compact),
+                ))
+                .child(toggle_row(
+                    "toggle-project-memory",
+                    "Project Memory (.rscode/memory.md)",
+                    "Inject project-specific instructions and learned conventions into every turn.",
+                    memory_enabled,
+                    Box::new(|wb, _| wb.agent_chat.memory_enabled = !wb.agent_chat.memory_enabled),
+                ))
+                .child(toggle_row(
+                    "toggle-active-file",
+                    "Include active editor file",
+                    "Attach the currently open file path as context when prompting.",
+                    include_active_file,
+                    Box::new(|wb, _| wb.agent_chat.include_active_file = !wb.agent_chat.include_active_file),
+                ))
+                .child(toggle_row(
+                    "toggle-workspace-tree",
+                    "Include workspace tree",
+                    "Provide top-level workspace folder structure to the agent.",
+                    include_workspace_tree,
+                    Box::new(|wb, _| wb.agent_chat.include_workspace_tree = !wb.agent_chat.include_workspace_tree),
+                ))
+                .child(
+                    div()
+                        .rounded(px(10.))
+                        .bg(bg_elevated)
+                        .border_1()
+                        .border_color(border)
+                        .p_3()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(fg_primary).child("Compact conversation"))
+                                .child(div().text_size(px(11.5)).text_color(fg_muted).child("Summarize older messages to free up context tokens.")),
+                        )
+                        .child(
+                            div()
+                                .id("settings-compact-now")
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .px_3()
+                                .py_1()
+                                .rounded(px(6.))
+                                .bg(btn_bg)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(btn_fg)
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .on_click(cx.listener(|wb, _, _, cx| {
+                                    wb.compact_conversation(cx);
+                                    wb.agent_chat.account_open = false;
+                                    cx.notify();
+                                }))
+                                .child(self.icon("fold", 12., 12., btn_fg))
+                                .child("Compact Now"),
+                        ),
+                )
+                .into_any_element(),
+            4 => {
+                let rules_on = self.agent_chat.rules_enabled;
+                let rules_path = std::env::var_os("USERPROFILE")
+                    .or_else(|| std::env::var_os("HOME"))
+                    .map(|h| PathBuf::from(h).join(".rscode").join("rules.md"));
+                let rules_preview = rules_path
+                    .as_ref()
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.chars().take(600).collect::<String>())
+                    .unwrap_or_else(|| "No custom rules configured yet. Create ~/.rscode/rules.md to inject instructions into every prompt.".into());
+                div()
+                    .id("settings-rules-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(fg_primary).child("Custom Rules"))
+                    .child(div().text_size(px(12.)).text_color(fg_muted).child("Global instructions injected into every agent turn from ~/.rscode/rules.md."))
+                    .child(toggle_row(
+                        "toggle-rules-enabled",
+                        "Enable Custom Rules",
+                        "Automatically include ~/.rscode/rules.md in system context.",
+                        rules_on,
+                        Box::new(|wb, _| wb.agent_chat.rules_enabled = !wb.agent_chat.rules_enabled),
+                    ))
+                    .child(
+                        div()
+                            .rounded(px(10.))
+                            .bg(bg_elevated)
+                            .border_1()
+                            .border_color(border)
+                            .p_3()
+                            .text_size(px(11.5))
+                            .text_color(fg_muted)
+                            .child(rules_preview),
+                    )
+                    .child(
+                        div()
+                            .id("settings-open-rules")
+                            .self_start()
+                            .px_3()
+                            .py_1p5()
+                            .rounded(px(6.))
+                            .bg(btn_bg)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(btn_fg)
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.9))
+                            .on_click(cx.listener(|wb, _, window, cx| {
+                                if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+                                    let p = PathBuf::from(home).join(".rscode").join("rules.md");
+                                    if !p.exists() {
+                                        if let Some(parent) = p.parent() {
+                                            let _ = std::fs::create_dir_all(parent);
+                                        }
+                                        let _ = std::fs::write(&p, "# Custom Agent Rules\n\n");
+                                    }
+                                    let url = format!("file:///{}", p.display().to_string().replace('\\', "/"));
+                                    wb.open_agent_chat_link(&url, window, cx);
+                                    wb.agent_chat.account_open = false;
+                                    cx.notify();
+                                }
+                            }))
+                            .child("Open rules.md in Editor"),
+                    )
+                    .into_any_element()
+            }
+            5 => {
+                let mcp_path = std::env::var_os("USERPROFILE")
+                    .or_else(|| std::env::var_os("HOME"))
+                    .map(|h| PathBuf::from(h).join(".rscode").join("mcp.json"));
+                let mut servers: Vec<(String, String)> = Vec::new();
+                if let Some(p) = &mcp_path
+                    && let Ok(raw) = std::fs::read_to_string(p)
+                    && let Ok(val) = serde_json::from_str::<Value>(&raw)
+                    && let Some(obj) = val.get("mcpServers").and_then(|v| v.as_object())
+                {
+                    for (name, cfg) in obj {
+                        let cmd = cfg.get("command").and_then(|v| v.as_str()).unwrap_or("(custom)");
+                        servers.push((name.clone(), cmd.to_string()));
+                    }
+                }
+                let mut pane = div()
+                    .id("settings-mcp-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(fg_primary).child("MCP Servers"))
+                    .child(div().text_size(px(12.)).text_color(fg_muted).child("Model Context Protocol servers configured in ~/.rscode/mcp.json."));
+                if servers.is_empty() {
+                    pane = pane.child(
+                        div()
+                            .p_3()
+                            .rounded(px(8.))
+                            .bg(rgba(0xffffff06))
+                            .border_1()
+                            .border_color(border)
+                            .text_size(px(12.))
+                            .text_color(fg_muted)
+                            .child("No MCP servers configured yet. Click below to open ~/.rscode/mcp.json."),
+                    );
+                } else {
+                    for (name, cmd) in servers {
+                        pane = pane.child(
+                            div()
+                                .rounded(px(10.))
+                                .bg(bg_elevated)
+                                .border_1()
+                                .border_color(border)
+                                .p_3()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(self.icon("extensions", 15., 15., accent))
+                                        .child(div().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(fg_primary).child(name)),
+                                )
+                                .child(div().text_size(px(11.5)).text_color(fg_muted).child(cmd)),
+                        );
+                    }
+                }
+                pane = pane.child(
+                    div()
+                        .id("settings-open-mcp")
+                        .self_start()
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(6.))
+                        .bg(btn_bg)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(btn_fg)
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .on_click(cx.listener(|wb, _, window, cx| {
+                            if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+                                let p = PathBuf::from(home).join(".rscode").join("mcp.json");
+                                if !p.exists() {
+                                    if let Some(parent) = p.parent() {
+                                        let _ = std::fs::create_dir_all(parent);
+                                    }
+                                    let _ = std::fs::write(&p, "{\n  \"mcpServers\": {}\n}\n");
+                                }
+                                let url = format!("file:///{}", p.display().to_string().replace('\\', "/"));
+                                wb.open_agent_chat_link(&url, window, cx);
+                                wb.agent_chat.account_open = false;
+                                cx.notify();
+                            }
+                        }))
+                        .child("Open mcp.json in Editor"),
+                );
+                pane.into_any_element()
+            }
+            _ => body.into_any_element(),
+        };
+
+        let nav_items: [(u8, &str, &str); 6] = [
+            (0, "plug", "Providers"),
+            (1, "shield", "Auto-Approve"),
+            (2, "bell", "Notifications"),
+            (3, "layers", "Context"),
+            (4, "book", "Rules"),
+            (5, "extensions", "MCP"),
+        ];
+        let mut sidebar = div()
+            .w(px(176.))
+            .flex_shrink_0()
+            .border_r_1()
+            .border_color(border)
+            .p_2p5()
+            .flex()
+            .flex_col()
+            .gap_1();
+        for (tab_id, icon_name, label) in nav_items {
+            let selected = active_tab == tab_id;
+            sidebar = sidebar.child(
+                div()
+                    .id(gpui::SharedString::from(format!("settings-tab-{tab_id}")))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2p5()
+                    .py_2()
+                    .rounded(px(6.))
+                    .when(selected, |el| el.bg(bg_hover).border_l_2().border_color(accent))
+                    .text_size(px(12.5))
+                    .font_weight(if selected { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                    .text_color(if selected { fg_primary } else { fg_muted })
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(bg_hover).text_color(fg_primary))
+                    .on_click(cx.listener(move |wb, _, _, cx| {
+                        wb.agent_chat.settings_tab = tab_id;
+                        cx.notify();
+                    }))
+                    .child(self.icon(icon_name, 14., 14., if selected { accent } else { fg_muted }))
+                    .child(label),
+            );
+        }
+
+        Some(
+            div()
+                .id("providers-modal-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x00000088))
+                .flex()
+                .items_center()
+                .justify_center()
+                .track_focus(&focus_handle)
+                .capture_key_down(cx.listener(|wb, event: &KeyDownEvent, _, cx| {
+                    let key = event.keystroke.key.as_str();
+                    let ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+                    if let Some(edit_id) = wb.agent_chat.editing_provider {
+                        let target = if wb.agent_chat.provider_field_focus == 0 {
+                            &mut wb.agent_chat.provider_key_input
+                        } else {
+                            &mut wb.agent_chat.provider_url_input
+                        };
+                        if ctrl && key == "v" {
+                            if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                                target.push_str(text.trim_end_matches(&['\r', '\n'][..]));
+                            }
+                        } else if ctrl && key == "c" {
+                            cx.write_to_clipboard(ClipboardItem::new_string(target.clone()));
+                        } else if ctrl && key == "x" {
+                            cx.write_to_clipboard(ClipboardItem::new_string(target.clone()));
+                            target.clear();
+                        } else if ctrl && (key == "backspace" || key == "delete") {
+                            target.clear();
+                        } else if key == "tab" {
+                            wb.agent_chat.provider_field_focus = if wb.agent_chat.provider_field_focus == 0 { 1 } else { 0 };
+                        } else if key == "backspace" || key == "delete" {
+                            target.pop();
+                        } else if key == "escape" {
+                            wb.agent_chat.editing_provider = None;
+                        } else if key == "enter" {
+                            let cfg = ProviderConfig {
+                                api_key: wb.agent_chat.provider_key_input.trim().to_string(),
+                                base_url: wb.agent_chat.provider_url_input.trim().to_string(),
+                                disabled: false,
+                            };
+                            wb.agent_chat.provider_configs.insert(edit_id.to_string(), cfg);
+                            save_provider_configs(&wb.agent_chat.provider_configs);
+                            wb.agent_chat.selected_provider = Some(edit_id);
+                            wb.agent_chat.editing_provider = None;
+                            wb.agent_chat.account_open = false;
+                            wb.agent_chat.models_status = format!("Querying {edit_id}...");
+                            wb.agent_chat.models.clear();
+                        } else if let Some(ch) = &event.keystroke.key_char {
+                            target.push_str(ch);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if key == "escape" {
+                        wb.agent_chat.account_open = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down(MouseButton::Left, cx.listener(|wb, _, _, cx| {
+                    wb.agent_chat.account_open = false;
+                    wb.agent_chat.editing_provider = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .id("providers-modal-card")
+                        .w(px(780.))
+                        .h(px(560.))
+                        .rounded(px(12.))
+                        .bg(bg_surface)
+                        .border_1()
+                        .border_color(border)
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .px_5()
+                                .py_3p5()
+                                .border_b_1()
+                                .border_color(border)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(self.icon("settings-gear", 16., 16., accent))
+                                        .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(fg_primary).child("Agent Settings")),
+                                )
+                                .child(
+                                    div()
+                                        .id("providers-modal-close")
+                                        .p_1()
+                                        .rounded(px(6.))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(bg_hover))
+                                        .on_click(cx.listener(|wb, _, _, cx| {
+                                            wb.agent_chat.account_open = false;
+                                            wb.agent_chat.editing_provider = None;
+                                            cx.notify();
+                                        }))
+                                        .child(self.icon("close", 15., 15., fg_muted)),
+                                ),
+                        )
+                        .child(div().flex().flex_1().min_h_0().child(sidebar).child(content_pane)),
+                )
+                .children(connect_dialog)
+                .into_any_element(),
+        )
+    }
+
+    fn commit_rename(&mut self) {
+        if self.agent_chat.renaming_title || self.agent_chat.renaming_in_sidebar {
+            let new_title = self.agent_chat.rename_box.value.trim().to_string();
+            let idx = self
+                .agent_chat
+                .renaming_conv
+                .unwrap_or(self.agent_chat.active_conv)
+                .min(self.agent_chat.conversations.len().saturating_sub(1));
+            if !new_title.is_empty()
+                && let Some(c) = self.agent_chat.conversations.get_mut(idx)
+            {
+                c.title = new_title;
+                save_conversations(&self.agent_chat.conversations);
+            }
+            self.agent_chat.renaming_title = false;
+            self.agent_chat.renaming_in_sidebar = false;
+            self.agent_chat.renaming_conv = None;
+        }
+    }
+
     pub(super) fn agent_chat_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.agent_chat.auto_loaded {
             self.agent_chat.auto_loaded = true;
@@ -2290,7 +3648,6 @@ impl Workbench {
         let search_open = self.agent_chat.search_open;
         let account_open = self.agent_chat.account_open;
         let hovered_model = self.agent_chat.hovered_model;
-        let active_icon_color = if active_model.brand == "claude" { rgba(0xd97757ff) } else { rgba(0x6ea8feff) };
         let models_status = self.agent_chat.models_status.clone();
         let sending = self.agent_chat.sending;
         let draft_text = self.agent_chat.draft.clone();
@@ -2346,7 +3703,78 @@ impl Workbench {
                             }))
                             .child(self.icon("search", 14., 14., fg_muted)),
                     )
-                    .child(div().pl_1().text_size(px(12.5)).font_weight(FontWeight::MEDIUM).text_color(fg_primary).whitespace_nowrap().overflow_hidden().child(active_title)),
+                    .child(if self.agent_chat.renaming_title {
+                        let rename_focused = self.agent_chat.rename_focus.is_focused(window);
+                        div()
+                            .id("gemini-title-edit")
+                            .w(px(190.))
+                            .h(px(24.))
+                            .px_1p5()
+                            .flex()
+                            .items_center()
+                            .rounded(px(4.))
+                            .bg(bg_elevated)
+                            .border_1()
+                            .border_color(rgba(0x6c8ae4ff))
+                            .text_size(px(12.5))
+                            .on_mouse_down(MouseButton::Left, cx.listener(|wb, _, window, cx| {
+                                window.focus(&wb.agent_chat.rename_focus, cx);
+                                cx.stop_propagation();
+                            }))
+                            .on_key_down(cx.listener(|wb, event: &KeyDownEvent, _, cx| {
+                                let k = event.keystroke.key.as_str();
+                                if k == "enter" {
+                                    let new_title = wb.agent_chat.rename_box.value.trim().to_string();
+                                    if !new_title.is_empty() {
+                                        let idx = wb.agent_chat.active_conv.min(wb.agent_chat.conversations.len().saturating_sub(1));
+                                        if let Some(c) = wb.agent_chat.conversations.get_mut(idx) {
+                                            c.title = new_title;
+                                            save_conversations(&wb.agent_chat.conversations);
+                                        }
+                                    }
+                                    wb.agent_chat.renaming_title = false;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                } else if k == "escape" {
+                                    wb.agent_chat.renaming_title = false;
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }))
+                            .child(self.input_text(
+                                InputId::AiChatRename,
+                                InputLook {
+                                    password: false,
+                                    placeholder: Some("Conversation title".into()),
+                                    focused: rename_focused,
+                                },
+                                cx,
+                            ))
+                            .into_any_element()
+                    } else {
+                        let title_for_click = active_title.clone();
+                        div()
+                            .id("gemini-conv-title")
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(fg_primary)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(bg_hover))
+                            .on_click(cx.listener(move |wb, _, window, cx| {
+                                wb.agent_chat.rename_box.set_value(title_for_click.clone());
+                                wb.agent_chat.rename_box.select_all();
+                                wb.agent_chat.renaming_title = true;
+                                window.focus(&wb.agent_chat.rename_focus, cx);
+                                cx.notify();
+                            }))
+                            .child(active_title)
+                            .into_any_element()
+                    }),
             )
             .child(
                 div()
@@ -2354,6 +3782,25 @@ impl Workbench {
                     .flex_shrink_0()
                     .items_center()
                     .gap_1()
+                    .child(
+                        div()
+                            .id("gemini-conv-menu-btn")
+                            .p_1()
+                            .rounded(px(6.))
+                            .when(self.agent_chat.conv_menu_open, |el| el.bg(bg_hover))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(bg_hover))
+                            .on_click(cx.listener(|wb, _, _, cx| {
+                                wb.agent_chat.conv_menu_open = !wb.agent_chat.conv_menu_open;
+                                wb.agent_chat.conv_menu_target = None;
+                                wb.agent_chat.model_menu_open = false;
+                                wb.agent_chat.effort_menu_open = false;
+                                wb.agent_chat.mode_menu_open = false;
+                                wb.agent_chat.context_menu_open = false;
+                                cx.notify();
+                            }))
+                            .child(self.icon("ellipsis", 14., 14., fg_muted)),
+                    )
                     .child(
                         div()
                             .id("gemini-account-btn")
@@ -2366,7 +3813,7 @@ impl Workbench {
                                 wb.agent_chat.account_open = !wb.agent_chat.account_open;
                                 cx.notify();
                             }))
-                            .child(self.icon("account", 14., 14., if has_key { rgba(0x4ec970ff) } else { fg_muted })),
+                            .child(self.icon("settings-gear", 14., 14., if has_key { rgba(0x4ec970ff) } else { fg_muted })),
                     )
                     .child(
                         div()
@@ -2428,6 +3875,7 @@ impl Workbench {
                 .top_0()
                 .bottom_0()
                 .w(px(14.))
+                .bg(bg_panel)
                 .cursor_pointer()
                 .on_hover(cx.listener(|wb, hovered: &bool, _, cx| {
                     wb.agent_chat.scrollbar_hovered = *hovered;
@@ -2475,7 +3923,7 @@ impl Workbench {
                 }))
                 .child(self.icon("arrow-down", 14., 14., fg_primary))
         });
-        let mut body = div().id("gemini-chat-scroll").flex_1().flex().flex_col().gap(px(18.)).px_4().py_4().overflow_y_scroll().track_scroll(&self.agent_chat.scroll_handle);
+        let mut body = div().id("gemini-chat-scroll").flex_1().min_w_0().flex().flex_col().gap(px(18.)).pl_4().pr(px(22.)).py_4().overflow_x_hidden().overflow_y_scroll().track_scroll(&self.agent_chat.scroll_handle);
         if messages.is_empty() {
             body = body.child(
                 div()
@@ -2945,11 +4393,23 @@ impl Workbench {
                                     .child("x"),
                             ),
                     );
-                for (label, status) in &self.agent_chat.plan_steps {
+                for (step_idx, (label, status)) in self.agent_chat.plan_steps.iter().enumerate() {
                     let (icon_name, col) = match *status {
                         2 => ("pass", fg_muted),
                         1 => ("loading", fg_primary),
                         _ => ("circle-large-outline", fg_muted),
+                    };
+                    let step_icon = if *status == 1 {
+                        let loading_path = self.app_root.join("node_modules/@vscode/codicons/src/icons/loading.svg").to_string_lossy().into_owned();
+                        gpui::AnimationExt::with_animation(
+                            svg().external_path(loading_path).size(px(14.)).text_color(col),
+                            ("agent-step-spin", step_idx),
+                            gpui::Animation::new(std::time::Duration::from_millis(1200)).repeat(),
+                            |icon, delta| icon.with_transformation(gpui::Transformation::rotate(gpui::percentage((delta * 30.).floor() / 30.))),
+                        )
+                        .into_any_element()
+                    } else {
+                        self.icon(icon_name, 14., 14., col).into_any_element()
                     };
                     steps_card = steps_card.child(
                         div()
@@ -2957,7 +4417,7 @@ impl Workbench {
                             .items_center()
                             .gap_2()
                             .text_size(px(11.5))
-                            .child(self.icon(icon_name, 14., 14., col))
+                            .child(step_icon)
                             .child(div().text_color(if *status == 2 { fg_muted } else { fg_primary }).child(label.clone())),
                     );
                 }
@@ -3445,11 +4905,7 @@ impl Workbench {
                                         *slot = next_tier;
                                     }
                                     wb.agent_chat.saved_tier = next_tier;
-                                    save_ai_prefs(&AiPrefs {
-                                        provider: wb.agent_chat.selected_provider.unwrap_or("").to_string(),
-                                        model_id: wb.agent_chat.saved_model_id.clone(),
-                                        tier_index: next_tier,
-                                    });
+                                    wb.agent_chat.persist_prefs();
                                 }
                                 cx.stop_propagation();
                                 cx.notify();
@@ -3552,18 +5008,7 @@ impl Workbench {
                                             wb.agent_chat.hovered_model = None;
                                             cx.notify();
                                         }))
-                                        .child(match active_model.brand {
-                                            "gemini" => img(PathBuf::from(GEMINI_ICON_PATH)).size(px(14.)).flex_shrink_0().into_any_element(),
-                                            "claude" => svg().external_path(CLAUDE_ICON_PATH).size(px(14.)).flex_shrink_0().text_color(active_icon_color).into_any_element(),
-                                            "openai" => self.icon("sparkle", 14., 14., rgba(0x10a37fff)).into_any_element(),
-                                            "deepseek" => self.icon("hubot", 14., 14., rgba(0x4d6bfeff)).into_any_element(),
-                                            "openrouter" => self.icon("globe", 14., 14., rgba(0x9b72cbff)).into_any_element(),
-                                            "groq" => self.icon("zap", 14., 14., rgba(0xf55036ff)).into_any_element(),
-                                            "xai" => self.icon("flame", 14., 14., fg_primary).into_any_element(),
-                                            "ollama" => self.icon("server", 14., 14., fg_muted).into_any_element(),
-                    "custom" => self.icon("server", 14., 14., fg_link).into_any_element(),
-                                            _ => self.icon("account", 14., 14., fg_muted).into_any_element(),
-                                        })
+                                        .child(self.provider_icon(active_model.brand, 14.))
                                         .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_color(fg_primary).child(active_model.name.clone()))
                                         .child(self.icon("chevron-down", 12., 12., fg_muted)),
                                 )
@@ -3635,13 +5080,31 @@ impl Workbench {
                                         .w(px(28.))
                                         .h(px(28.))
                                         .rounded(px(14.))
-                                        .bg(btn_bg)
+                                        .bg(if sending { rgba(0xf85149ff) } else { btn_bg })
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .when(sending, |el| el.opacity(0.5))
-                                        .when(!sending, |el| el.cursor_pointer().hover(|s| s.opacity(0.88)).on_click(cx.listener(|wb, _, _, cx| wb.send_gemini_prompt(cx))))
-                                        .child(if sending { self.icon("loading", 14., 14., btn_fg) } else { self.icon("arrow-up", 14., 14., btn_fg) }),
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.88))
+                                        .on_click(cx.listener(move |wb, _, _, cx| {
+                                            if wb.agent_chat.sending {
+                                                wb.agent_chat.cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                                                wb.agent_chat.approval_gate.cancel();
+                                                wb.agent_chat.pending_approval = None;
+                                                wb.agent_chat.sending = false;
+                                                wb.agent_chat.activity_status = None;
+                                                wb.agent_chat.streaming_reply.clear();
+                                                wb.agent_chat.request_gen = wb.agent_chat.request_gen.wrapping_add(1);
+                                                cx.notify();
+                                            } else {
+                                                wb.send_gemini_prompt(cx);
+                                            }
+                                        }))
+                                        .child(if sending {
+                                            self.icon("debug-stop", 14., 14., rgba(0xffffffff))
+                                        } else {
+                                            self.icon("arrow-up", 14., 14., btn_fg)
+                                        }),
                                 ),
                         ),
                 ),
@@ -3662,7 +5125,13 @@ impl Workbench {
                 .flex_col()
                 .p_2()
                 .gap_2()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Left, cx.listener(|wb, _, _, cx| {
+                    wb.agent_chat.conv_menu_open = false;
+                    wb.agent_chat.conv_menu_target = None;
+                    wb.commit_rename();
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
                 .child(
                     div()
                         .id("gemini-sb-close")
@@ -3739,11 +5208,67 @@ impl Workbench {
                             .cursor_pointer()
                             .hover(move |s| s.bg(bg_hover))
                             .on_click(cx.listener(move |wb, _, _, cx| {
+                                if wb.agent_chat.renaming_in_sidebar && wb.agent_chat.renaming_conv == Some(i) {
+                                    cx.stop_propagation();
+                                    return;
+                                }
                                 wb.agent_chat.active_conv = i;
                                 wb.agent_chat.sidebar_open = false;
                                 cx.notify();
                             }))
-                            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_size(px(12.)).text_color(if sel { fg_primary } else { fg_muted }).child(c.title.clone()))
+                            .child(if self.agent_chat.renaming_in_sidebar && self.agent_chat.renaming_conv == Some(i) {
+                                let rf = self.agent_chat.rename_focus.is_focused(window);
+                                div()
+                                    .id(("gemini-sb-rename", i))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(22.))
+                                    .px_1()
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(4.))
+                                    .bg(bg_elevated)
+                                    .border_1()
+                                    .border_color(rgba(0x6c8ae4ff))
+                                    .text_size(px(12.))
+                                    .on_mouse_down(MouseButton::Left, cx.listener(|wb, _, window, cx| {
+                                        window.focus(&wb.agent_chat.rename_focus, cx);
+                                        cx.stop_propagation();
+                                    }))
+                                    .on_key_down(cx.listener(move |wb, event: &KeyDownEvent, _, cx| {
+                                        let k = event.keystroke.key.as_str();
+                                        if k == "enter" {
+                                            let new_title = wb.agent_chat.rename_box.value.trim().to_string();
+                                            if !new_title.is_empty()
+                                                && let Some(conv) = wb.agent_chat.conversations.get_mut(i)
+                                            {
+                                                conv.title = new_title;
+                                                save_conversations(&wb.agent_chat.conversations);
+                                            }
+                                            wb.agent_chat.renaming_in_sidebar = false;
+                                            wb.agent_chat.renaming_conv = None;
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        } else if k == "escape" {
+                                            wb.agent_chat.renaming_in_sidebar = false;
+                                            wb.agent_chat.renaming_conv = None;
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(self.input_text(
+                                        InputId::AiChatRename,
+                                        InputLook {
+                                            password: false,
+                                            placeholder: Some("Conversation title".into()),
+                                            focused: rf,
+                                        },
+                                        cx,
+                                    ))
+                                    .into_any_element()
+                            } else {
+                                div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_size(px(12.)).text_color(if sel { fg_primary } else { fg_muted }).child(c.title.clone()).into_any_element()
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -3758,6 +5283,7 @@ impl Workbench {
                                             .cursor_pointer()
                                             .hover(move |s| s.bg(bg_panel))
                                             .on_click(cx.listener(move |wb, _, _, cx| {
+                                                cx.stop_propagation();
                                                 if let Some(conv) = wb.agent_chat.conversations.get_mut(i) {
                                                     conv.pinned = !conv.pinned;
                                                 }
@@ -3768,12 +5294,28 @@ impl Workbench {
                                     )
                                     .child(
                                         div()
+                                            .id(("gemini-conv-row-menu", i))
+                                            .p_0p5()
+                                            .rounded(px(4.))
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(bg_panel))
+                                            .on_click(cx.listener(move |wb, _, _, cx| {
+                                                cx.stop_propagation();
+                                                wb.agent_chat.conv_menu_target = Some(i);
+                                                wb.agent_chat.conv_menu_open = true;
+                                                cx.notify();
+                                            }))
+                                            .child(self.icon("ellipsis", 12., 12., fg_muted)),
+                                    )
+                                    .child(
+                                        div()
                                             .id(("gemini-del-conv", i))
                                             .p_0p5()
                                             .rounded(px(4.))
                                             .cursor_pointer()
                                             .hover(move |s| s.bg(bg_panel))
                                             .on_click(cx.listener(move |wb, _, _, cx| {
+                                                cx.stop_propagation();
                                                 if wb.agent_chat.conversations.len() > 1 {
                                                     wb.agent_chat.conversations.remove(i);
                                                     wb.agent_chat.active_conv = wb.agent_chat.active_conv.min(wb.agent_chat.conversations.len() - 1);
@@ -3807,7 +5349,8 @@ impl Workbench {
                     .hover(move |s| s.bg(bg_hover).text_color(fg_primary))
                     .on_click(cx.listener(|wb, _, _, cx| {
                         wb.agent_chat.sidebar_open = false;
-                        wb.agent_chat.settings_open = true;
+                        wb.agent_chat.account_open = true;
+            wb.agent_chat.settings_tab = 0;
                         wb.agent_chat.account_open = false;
                         cx.notify();
                     }))
@@ -3870,350 +5413,6 @@ impl Workbench {
                         }))
                         .child(div().flex().items_center().gap_2().child(self.icon("comment", 13., 13., fg_muted)).child(div().text_size(px(12.)).text_color(fg_primary).child(c.title.clone())))
                         .child(div().text_size(px(10.5)).text_color(fg_muted).child(if c.updated_at > 0 { format_relative_time(c.updated_at) } else { c.updated.clone() })),
-                );
-            }
-            pop
-        });
-
-        let account_popup = account_open.then(|| {
-            let providers: [(&str, &str, &str, &str); 8] = [
-                ("gemini", "Gemini", "GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta"),
-                ("anthropic", "Claude", "ANTHROPIC_API_KEY", "https://api.anthropic.com/v1"),
-                ("openai", "OpenAI", "OPENAI_API_KEY", "https://api.openai.com/v1"),
-                ("deepseek", "DeepSeek", "DEEPSEEK_API_KEY", "https://api.deepseek.com/v1"),
-                ("openrouter", "OpenRouter", "OPENROUTER_API_KEY", "https://openrouter.ai/api/v1"),
-                ("groq", "Groq", "GROQ_API_KEY", "https://api.groq.com/openai/v1"),
-                ("xai", "xAI (Grok)", "XAI_API_KEY", "https://api.x.ai/v1"),
-                ("ollama", "Ollama (local)", "OLLAMA_API_KEY", "http://localhost:11434/v1"),
-            ];
-            let mut pop = div()
-                .id("gemini-account-popup")
-                .absolute()
-                .left(px(10.))
-                .right(px(10.))
-                .top(px(44.))
-                .p_4()
-                .rounded(px(10.))
-                .bg(bg_surface)
-                .border_1()
-                .border_color(border)
-                .flex()
-                .flex_col()
-                .gap_2()
-                .on_scroll(cx.listener(|_, _, _, cx| cx.stop_propagation()))
-                .on_mouse_down(MouseButton::Left, cx.listener(|wb, _, window, cx| {
-                    if let Some(fh) = wb.agent_chat.focus.clone() {
-                        window.focus(&fh, cx);
-                    }
-                    cx.stop_propagation();
-                }));
-
-            if let Some(edit_id) = self.agent_chat.editing_provider {
-                let (_, label_s, env_key_s, default_url) = providers.iter().copied().find(|(id, _, _, _)| *id == edit_id).unwrap_or(("gemini", "Gemini", "GEMINI_API_KEY", ""));
-                let needs_key = edit_id != "ollama";
-                let focus_field = self.agent_chat.provider_field_focus;
-                let key_display = if self.agent_chat.provider_key_input.is_empty() {
-                    if focus_field == 0 { "|".to_string() } else { format!("Paste {env_key_s}...") }
-                } else {
-                    let masked = "*".repeat(self.agent_chat.provider_key_input.len().min(28));
-                    if focus_field == 0 { format!("{masked}|") } else { masked }
-                };
-                let url_display = if self.agent_chat.provider_url_input.is_empty() {
-                    if focus_field == 1 { format!("{default_url}|") } else { default_url.to_string() }
-                } else if focus_field == 1 {
-                    format!("{}|", self.agent_chat.provider_url_input)
-                } else {
-                    self.agent_chat.provider_url_input.clone()
-                };
-                pop = pop
-                    .child(div().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(fg_primary).child(format!("Configure {label_s}")))
-                    .when(needs_key, |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(div().text_size(px(10.5)).text_color(fg_muted).child("API Key"))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(
-                                            div()
-                                                .id("gemini-prov-key-paste")
-                                                .px_1p5()
-                                                .py_0p5()
-                                                .rounded(px(4.))
-                                                .bg(bg_panel)
-                                                .border_1()
-                                                .border_color(border)
-                                                .text_size(px(10.))
-                                                .text_color(fg_primary)
-                                                .cursor_pointer()
-                                                .hover(move |s| s.bg(bg_hover))
-                                                .on_click(cx.listener(|wb, _, _, cx| {
-                                                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                                                        wb.agent_chat.provider_key_input = text.trim().to_string();
-                                                        wb.agent_chat.provider_field_focus = 0;
-                                                        cx.notify();
-                                                    }
-                                                }))
-                                                .child("Paste"),
-                                        )
-                                        .when(!self.agent_chat.provider_key_input.is_empty(), |row| {
-                                            row.child(
-                                                div()
-                                                    .id("gemini-prov-key-clear")
-                                                    .px_1p5()
-                                                    .py_0p5()
-                                                    .rounded(px(4.))
-                                                    .text_size(px(10.))
-                                                    .text_color(fg_muted)
-                                                    .cursor_pointer()
-                                                    .hover(move |s| s.bg(bg_hover))
-                                                    .on_click(cx.listener(|wb, _, _, cx| {
-                                                        wb.agent_chat.provider_key_input.clear();
-                                                        cx.notify();
-                                                    }))
-                                                    .child("Clear"),
-                                            )
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("gemini-prov-key-input")
-                                .px_2p5()
-                                .py_1p5()
-                                .rounded(px(6.))
-                                .bg(bg_panel)
-                                .border_1()
-                                .border_color(if focus_field == 0 { rgba(0x4d9effff) } else { border })
-                                .text_size(px(11.5))
-                                .text_color(if self.agent_chat.provider_key_input.is_empty() { fg_muted } else { fg_primary })
-                                .cursor_text()
-                                .on_click(cx.listener(|wb, _, window, cx| {
-                                    wb.agent_chat.provider_field_focus = 0;
-                                    if let Some(fh) = wb.agent_chat.focus.clone() {
-                                        window.focus(&fh, cx);
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(key_display),
-                        )
-                    })
-                    .child(div().text_size(px(10.5)).text_color(fg_muted).child("Base URL"))
-                    .child(
-                        div()
-                            .id("gemini-prov-url-input")
-                            .px_2p5()
-                            .py_1p5()
-                            .rounded(px(6.))
-                            .bg(bg_panel)
-                            .border_1()
-                            .border_color(if focus_field == 1 { rgba(0x4d9effff) } else { border })
-                            .text_size(px(11.5))
-                            .text_color(if self.agent_chat.provider_url_input.is_empty() { fg_muted } else { fg_primary })
-                            .cursor_text()
-                            .on_click(cx.listener(|wb, _, window, cx| {
-                                wb.agent_chat.provider_field_focus = 1;
-                                if let Some(fh) = wb.agent_chat.focus.clone() {
-                                    window.focus(&fh, cx);
-                                }
-                                cx.notify();
-                            }))
-                            .child(url_display),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .pt_1()
-                            .child(
-                                div()
-                                    .id("gemini-prov-back")
-                                    .px_2p5()
-                                    .py_1()
-                                    .rounded(px(6.))
-                                    .text_size(px(11.5))
-                                    .text_color(fg_muted)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(bg_hover))
-                                    .on_click(cx.listener(|wb, _, _, cx| {
-                                        wb.agent_chat.editing_provider = None;
-                                        cx.notify();
-                                    }))
-                                    .child("Back"),
-                            )
-                            .child(
-                                div()
-                                    .id("gemini-prov-save")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded(px(6.))
-                                    .bg(btn_bg)
-                                    .text_size(px(11.5))
-                                    .text_color(btn_fg)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |wb, _, _, cx| {
-                                        let cfg = ProviderConfig {
-                                            api_key: wb.agent_chat.provider_key_input.trim().to_string(),
-                                            base_url: wb.agent_chat.provider_url_input.trim().to_string(),
-                                            disabled: false,
-                                        };
-                                        wb.agent_chat.provider_configs.insert(edit_id.to_string(), cfg);
-                                        save_provider_configs(&wb.agent_chat.provider_configs);
-                                        let cfgs = wb.agent_chat.provider_configs.clone();
-                                        wb.agent_chat.selected_provider = Some(edit_id);
-                                        wb.agent_chat.editing_provider = None;
-                                        wb.agent_chat.account_open = false;
-                                        wb.agent_chat.model_menu_open = true;
-                                        wb.agent_chat.models_status = format!("Querying {label_s}...");
-                                        wb.agent_chat.models.clear();
-                                        cx.notify();
-                                        cx.spawn(async move |this, cx| {
-                                            let result = cx.background_executor().spawn(async move {
-                                                fetch_gemini_models(&cfgs)
-                                            }).await;
-                                            let _ = this.update(cx, |wb, cx| {
-                                                match result {
-                                                    Ok(list) => {
-                                                        let filtered: Vec<ModelEntry> = list.into_iter().filter(|m| m.provider == edit_id).collect();
-                                                        let count = filtered.len();
-                                                        wb.agent_chat.provider_status.insert(edit_id.to_string(), count > 0);
-                                                        wb.agent_chat.model_tiers = vec![1; count];
-                                                        wb.agent_chat.models = filtered;
-                                                        wb.agent_chat.model_index = 0;
-                                                        wb.agent_chat.models_status = if count == 0 {
-                                                            format!("No models in {label_s} (revisa key/URL)")
-                                                        } else {
-                                                            format!("{count} models from {label_s}")
-                                                        };
-                                                    }
-                                                    Err(err) => {
-                                                        wb.agent_chat.provider_status.insert(edit_id.to_string(), false);
-                                                        wb.agent_chat.models_status = err;
-                                                    }
-                                                }
-                                                cx.notify();
-                                            });
-                                        })
-                                        .detach();
-                                    }))
-                                    .child("Save"),
-                            ),
-                    );
-                return pop;
-            }
-
-            pop = pop
-                .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(fg_primary).child("Providers"))
-                .child(div().text_size(px(10.5)).text_color(fg_muted).pb_1().child("Configure API keys & endpoints (~/.rscode/providers.json)"));
-            for (i, (id, label, env_key, default_url)) in providers.iter().enumerate() {
-                let id_s = *id;
-                let label_s = *label;
-                let env_key_s = *env_key;
-                let default_url_s = *default_url;
-                let selected = self.agent_chat.selected_provider == Some(id_s);
-                let has_key = id_s == "ollama" || !resolve_key(id_s, env_key_s, &self.agent_chat.provider_configs).is_empty();
-                pop = pop.child(
-                    div()
-                        .id(("gemini-prov-opt", i))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded(px(6.))
-                        .when(selected, |el| el.bg(bg_panel).border_1().border_color(border))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(bg_hover))
-                        .on_click(cx.listener(move |wb, _, _, cx| {
-                            if !has_key {
-                                let existing = wb.agent_chat.provider_configs.get(id_s).cloned().unwrap_or_default();
-                                wb.agent_chat.provider_key_input = existing.api_key;
-                                wb.agent_chat.provider_url_input = if existing.base_url.is_empty() { default_url_s.to_string() } else { existing.base_url };
-                                wb.agent_chat.provider_field_focus = if id_s == "ollama" { 1 } else { 0 };
-                                wb.agent_chat.editing_provider = Some(id_s);
-                                cx.notify();
-                                return;
-                            }
-                            let cfgs = wb.agent_chat.provider_configs.clone();
-                            wb.agent_chat.selected_provider = Some(id_s);
-                            wb.agent_chat.account_open = false;
-                            wb.agent_chat.model_menu_open = true;
-                            wb.agent_chat.models_status = format!("Querying {label_s}...");
-                            wb.agent_chat.models.clear();
-                            cx.notify();
-                            cx.spawn(async move |this, cx| {
-                                let result = cx.background_executor().spawn(async move {
-                                    fetch_gemini_models(&cfgs)
-                                }).await;
-                                let _ = this.update(cx, |wb, cx| {
-                                    match result {
-                                        Ok(list) => {
-                                            let filtered: Vec<ModelEntry> = list.into_iter().filter(|m| m.provider == id_s).collect();
-                                            let count = filtered.len();
-                                            wb.agent_chat.provider_status.insert(id_s.to_string(), count > 0);
-                                            wb.agent_chat.model_tiers = vec![1; count];
-                                            wb.agent_chat.models = filtered;
-                                            wb.agent_chat.model_index = 0;
-                                            wb.agent_chat.models_status = if count == 0 {
-                                                format!("No models in {label_s} (revisa {env_key_s})")
-                                            } else {
-                                                format!("{count} models from {label_s}")
-                                            };
-                                        }
-                                        Err(err) => {
-                                            wb.agent_chat.provider_status.insert(id_s.to_string(), false);
-                                            wb.agent_chat.models_status = err;
-                                        }
-                                    }
-                                    cx.notify();
-                                });
-                            })
-                            .detach();
-                        }))
-                        .child(div().text_size(px(12.)).text_color(if selected { fg_primary } else { fg_muted }).child(*label))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .child({
-                                    let (badge_text, badge_color) = if !has_key {
-                                        ("Configure", fg_muted)
-                                    } else {
-                                        match self.agent_chat.provider_status.get(id_s) {
-                                            Some(true) => ("Connected", rgba(0x4ec970ff)),
-                                            Some(false) => ("Error", rgba(0xf14c4cff)),
-                                            None => ("Saved", rgba(0xcca700ff)),
-                                        }
-                                    };
-                                    div().text_size(px(10.)).text_color(badge_color).child(badge_text)
-                                })
-                                .child(
-                                    div()
-                                        .id(("gemini-prov-edit", i))
-                                        .p_1()
-                                        .rounded(px(4.))
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(bg_panel))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                        .on_click(cx.listener(move |wb, _, _, cx| {
-                                            let existing = wb.agent_chat.provider_configs.get(id_s).cloned().unwrap_or_default();
-                                            wb.agent_chat.provider_key_input = existing.api_key;
-                                            wb.agent_chat.provider_url_input = if existing.base_url.is_empty() { default_url_s.to_string() } else { existing.base_url };
-                                            wb.agent_chat.provider_field_focus = if id_s == "ollama" { 1 } else { 0 };
-                                            wb.agent_chat.editing_provider = Some(id_s);
-                                            cx.stop_propagation();
-                                            cx.notify();
-                                        }))
-                                        .child(self.icon("edit", 12., 12., fg_muted)),
-                                ),
-                        ),
                 );
             }
             pop
@@ -4316,11 +5515,7 @@ impl Workbench {
                                 if let Some(sel) = wb.agent_chat.models.get(idx) {
                                     wb.agent_chat.saved_model_id = sel.id.clone();
                                     wb.agent_chat.saved_tier = *wb.agent_chat.model_tiers.get(idx).unwrap_or(&1);
-                                    save_ai_prefs(&AiPrefs {
-                                        provider: wb.agent_chat.selected_provider.unwrap_or("").to_string(),
-                                        model_id: wb.agent_chat.saved_model_id.clone(),
-                                        tier_index: wb.agent_chat.saved_tier,
-                                    });
+                                    wb.agent_chat.persist_prefs();
                                 }
                                 wb.agent_chat.model_menu_open = false;
                                 wb.agent_chat.hovered_model = None;
@@ -4537,131 +5732,6 @@ impl Workbench {
                 .child(p)
         });
 
-        let settings_popup = self.agent_chat.settings_open.then(|| {
-            let turbo_on = self.agent_chat.mode_index == 2;
-            let mem_on = self.agent_chat.memory_enabled;
-            let tps_on = self.agent_chat.show_tok_per_sec;
-            div()
-                .id("gemini-settings-popup")
-                .absolute()
-                .left(px(10.))
-                .right(px(10.))
-                .top(px(44.))
-                .p_4()
-                .rounded(px(10.))
-                .bg(bg_surface)
-                .border_1()
-                .border_color(border)
-                .flex()
-                .flex_col()
-                .gap_2p5()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(fg_primary).child("Chat Settings"))
-                        .child(
-                            div()
-                                .id("gemini-settings-close")
-                                .p_1()
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(bg_hover))
-                                .on_click(cx.listener(|wb, _, _, cx| {
-                                    wb.agent_chat.settings_open = false;
-                                    cx.notify();
-                                }))
-                                .child(self.icon("close", 13., 13., fg_muted)),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("gemini-set-turbo")
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded(px(6.))
-                        .bg(bg_panel)
-                        .border_1()
-                        .border_color(border)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(bg_hover))
-                        .on_click(cx.listener(|wb, _, _, cx| {
-                            wb.agent_chat.mode_index = if wb.agent_chat.mode_index == 2 { 0 } else { 2 };
-                            cx.notify();
-                        }))
-                        .child(div().text_size(px(12.)).text_color(fg_primary).child("Auto-Approve (Turbo)"))
-                        .child(div().text_size(px(10.5)).text_color(if turbo_on { rgba(0x4ec970ff) } else { fg_muted }).child(if turbo_on { "ON" } else { "OFF" })),
-                )
-                .child(
-                    div()
-                        .id("gemini-set-memory")
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded(px(6.))
-                        .bg(bg_panel)
-                        .border_1()
-                        .border_color(border)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(bg_hover))
-                        .on_click(cx.listener(|wb, _, _, cx| {
-                            wb.agent_chat.memory_enabled = !wb.agent_chat.memory_enabled;
-                            cx.notify();
-                        }))
-                        .child(div().text_size(px(12.)).text_color(fg_primary).child("Project Memory (.rscode/memory.md)"))
-                        .child(div().text_size(px(10.5)).text_color(if mem_on { rgba(0x4ec970ff) } else { fg_muted }).child(if mem_on { "ON" } else { "OFF" })),
-                )
-                .child(
-                    div()
-                        .id("gemini-set-tps")
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px_2p5()
-                        .py_1p5()
-                        .rounded(px(6.))
-                        .bg(bg_panel)
-                        .border_1()
-                        .border_color(border)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(bg_hover))
-                        .on_click(cx.listener(|wb, _, _, cx| {
-                            wb.agent_chat.show_tok_per_sec = !wb.agent_chat.show_tok_per_sec;
-                            cx.notify();
-                        }))
-                        .child(div().text_size(px(12.)).text_color(fg_primary).child("Show speed (~tok/s)"))
-                        .child(div().text_size(px(10.5)).text_color(if tps_on { rgba(0x4ec970ff) } else { fg_muted }).child(if tps_on { "ON" } else { "OFF" })),
-                )
-                .child(
-                    div()
-                        .id("gemini-set-providers")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap_1p5()
-                        .px_3()
-                        .py_1p5()
-                        .rounded(px(6.))
-                        .bg(btn_bg)
-                        .text_size(px(12.))
-                        .text_color(btn_fg)
-                        .cursor_pointer()
-                        .on_click(cx.listener(|wb, _, _, cx| {
-                            wb.agent_chat.settings_open = false;
-                            wb.agent_chat.account_open = true;
-                            cx.notify();
-                        }))
-                        .child("Manage providers & API keys"),
-                )
-        });
-
         let effort_dropdown = self.agent_chat.effort_menu_open.then(|| {
             let cur_tier = self.agent_chat.model_tiers.get(active_idx).copied().unwrap_or(1);
             let mut menu = div()
@@ -4693,19 +5763,11 @@ impl Workbench {
                         .cursor_pointer()
                         .hover(move |s| s.bg(bg_hover).text_color(fg_primary))
                         .on_click(cx.listener(move |wb, _, _, cx| {
-                            let len = wb.agent_chat.models.len();
-                            if len > 0 {
-                                let idx = wb.agent_chat.model_index % len;
-                                if let Some(slot) = wb.agent_chat.model_tiers.get_mut(idx) {
-                                    *slot = tier_i;
-                                }
-                                wb.agent_chat.saved_tier = tier_i;
-                                save_ai_prefs(&AiPrefs {
-                                    provider: wb.agent_chat.selected_provider.unwrap_or("").to_string(),
-                                    model_id: wb.agent_chat.saved_model_id.clone(),
-                                    tier_index: tier_i,
-                                });
+                            if let Some(slot) = wb.agent_chat.model_tiers.get_mut(active_idx) {
+                                *slot = tier_i;
                             }
+                            wb.agent_chat.saved_tier = tier_i;
+                            wb.agent_chat.persist_prefs();
                             wb.agent_chat.effort_menu_open = false;
                             cx.notify();
                         }))
@@ -4716,14 +5778,164 @@ impl Workbench {
             menu
         });
 
-        let backdrop = (model_menu_open || self.agent_chat.effort_menu_open || mode_menu_open || context_menu_open || sidebar_open || search_open || account_open || self.agent_chat.settings_open).then(|| {
+        let conv_menu_popup = self.agent_chat.conv_menu_open.then(|| {
+            let conv_idx = self.agent_chat.conv_menu_target.unwrap_or(self.agent_chat.active_conv).min(self.agent_chat.conversations.len().saturating_sub(1));
+            let is_pinned = self.agent_chat.conversations.get(conv_idx).is_some_and(|c| c.pinned);
+            let menu_item = |id: &'static str, icon_name: &'static str, label: &'static str, color: gpui::Rgba, on_click: Box<dyn Fn(&mut Workbench, &mut Window, &mut Context<Workbench>)>| {
+                div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1p5()
+                    .text_size(px(12.))
+                    .text_color(color)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(bg_hover))
+                    .on_click(cx.listener(move |wb, _, window, cx| {
+                        wb.agent_chat.conv_menu_open = false;
+                        wb.agent_chat.conv_menu_target = None;
+                        on_click(wb, window, cx);
+                        cx.notify();
+                    }))
+                    .child(self.icon(icon_name, 13., 13., color))
+                    .child(label)
+            };
+            let is_from_sidebar = self.agent_chat.conv_menu_target.is_some();
+            let row_pos = self.agent_chat.conv_menu_target.unwrap_or(0);
+            let pop_top = if is_from_sidebar {
+                (88.0 + (row_pos as f32) * 30.0).min(380.0)
+            } else {
+                40.0
+            };
+            div()
+                .id("gemini-conv-menu-popup")
+                .absolute()
+                .when(is_from_sidebar, |el| el.left(px(120.)))
+                .when(!is_from_sidebar, |el| el.right(px(10.)))
+                .top(px(pop_top))
+                .w(px(180.))
+                .rounded(px(10.))
+                .bg(bg_surface)
+                .border_1()
+                .border_color(border)
+                .py_1p5()
+                .flex()
+                .flex_col()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(menu_item(
+                    "conv-menu-rename",
+                    "edit",
+                    "Rename",
+                    fg_primary,
+                    Box::new(move |wb, window, cx| {
+                        if let Some(c) = wb.agent_chat.conversations.get(conv_idx) {
+                            let title = c.title.clone();
+                            wb.agent_chat.rename_box.set_value(title);
+                            wb.agent_chat.rename_box.select_all();
+                            wb.agent_chat.renaming_conv = Some(conv_idx);
+                            if wb.agent_chat.sidebar_open {
+                                wb.agent_chat.renaming_in_sidebar = true;
+                                wb.agent_chat.renaming_title = false;
+                            } else {
+                                wb.agent_chat.renaming_in_sidebar = false;
+                                wb.agent_chat.renaming_title = true;
+                            }
+                            window.focus(&wb.agent_chat.rename_focus, cx);
+                        }
+                    }),
+                ))
+                .child(menu_item(
+                    "conv-menu-pin",
+                    "pin",
+                    if is_pinned { "Unpin" } else { "Pin" },
+                    fg_primary,
+                    Box::new(move |wb, _, _| {
+                        if let Some(c) = wb.agent_chat.conversations.get_mut(conv_idx) {
+                            c.pinned = !c.pinned;
+                            save_conversations(&wb.agent_chat.conversations);
+                        }
+                    }),
+                ))
+                .child(menu_item(
+                    "conv-menu-copy",
+                    "copy",
+                    "Copy",
+                    fg_primary,
+                    Box::new(move |wb, _, cx| {
+                        if let Some(c) = wb.agent_chat.conversations.get(conv_idx) {
+                            let text = c
+                                .messages
+                                .iter()
+                                .map(|m| {
+                                    let role = if m.is_user { "User" } else { "Assistant" };
+                                    format!("{role}: {}", m.text)
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n\n");
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        }
+                    }),
+                ))
+                .child(menu_item(
+                    "conv-menu-fork",
+                    "repo-forked",
+                    "Fork",
+                    fg_primary,
+                    Box::new(move |wb, _, _| {
+                        if let Some(c) = wb.agent_chat.conversations.get(conv_idx).cloned() {
+                            let mut forked = c;
+                            forked.title = format!("{} (fork)", forked.title);
+                            forked.updated = "now".into();
+                            forked.updated_at = now_unix_secs();
+                            wb.agent_chat.conversations.insert(0, forked);
+                            wb.agent_chat.active_conv = 0;
+                            save_conversations(&wb.agent_chat.conversations);
+                        }
+                    }),
+                ))
+                .child(div().my_1().h(px(1.)).bg(border))
+                .child(menu_item(
+                    "conv-menu-delete",
+                    "trash",
+                    "Delete",
+                    rgba(0xf85149ff),
+                    Box::new(move |wb, _, _| {
+                        if wb.agent_chat.conversations.len() > 1 {
+                            wb.agent_chat.conversations.remove(conv_idx);
+                            wb.agent_chat.active_conv = wb.agent_chat.active_conv.min(wb.agent_chat.conversations.len().saturating_sub(1));
+                        } else if let Some(c) = wb.agent_chat.conversations.get_mut(0) {
+                            c.messages.clear();
+                            c.compacted_summary = None;
+                            c.compacted_up_to = 0;
+                        }
+                        save_conversations(&wb.agent_chat.conversations);
+                    }),
+                ))
+                .child(div().my_1().h(px(1.)).bg(border))
+                .child(menu_item(
+                    "conv-menu-settings",
+                    "settings-gear",
+                    "Settings",
+                    fg_primary,
+                    Box::new(|wb, _, _| {
+                        wb.agent_chat.account_open = true;
+                        wb.agent_chat.settings_tab = 0;
+                    }),
+                ))
+        });
+
+        let backdrop = (model_menu_open || self.agent_chat.effort_menu_open || mode_menu_open || context_menu_open || sidebar_open || search_open || self.agent_chat.conv_menu_open || self.agent_chat.settings_open).then(|| {
             div().id("gemini-menu-backdrop").absolute().inset_0().on_mouse_down(MouseButton::Left, cx.listener(|wb, _, _, cx| {
+                wb.commit_rename();
                 wb.agent_chat.model_menu_open = false;
                 wb.agent_chat.effort_menu_open = false;
                 wb.agent_chat.mode_menu_open = false;
                 wb.agent_chat.context_menu_open = false;
                 wb.agent_chat.sidebar_open = false;
                 wb.agent_chat.search_open = false;
+                wb.agent_chat.conv_menu_open = false;
                 wb.agent_chat.account_open = false;
                 wb.agent_chat.settings_open = false;
                 wb.agent_chat.hovered_model = None;
@@ -4757,8 +5969,8 @@ impl Workbench {
             .child(
                 div()
                     .flex_1()
-                    .h(px(4.))
-                    .rounded(px(2.))
+                    .h(px(6.))
+                    .rounded(px(3.))
                     .bg(bg_surface)
                     .overflow_hidden()
                     .child(div().h_full().w(gpui::relative((ctx_pct / 100.0).max(0.01))).bg(ctx_color)),
@@ -4787,6 +5999,10 @@ impl Workbench {
                     .on_click(cx.listener(|wb, _, _, cx| {
                         wb.compact_conversation(cx);
                     }))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(self.icon("fold", 12., 12., fg_muted))
                     .child("Compact"),
             );
 
@@ -4799,6 +6015,7 @@ impl Workbench {
             .flex_col()
             .bg(bg_panel)
             .on_mouse_down(MouseButton::Left, cx.listener(|wb, _, window, cx| {
+                wb.commit_rename();
                 if let Some(fh) = wb.agent_chat.focus.clone() {
                     window.focus(&fh, cx);
                 }
@@ -4951,8 +6168,7 @@ impl Workbench {
             .child(footer)
             .children(conv_sidebar)
             .children(search_popup)
-            .children(account_popup)
-            .children(settings_popup)
+            .children(conv_menu_popup)
             .children(context_dropdown)
             .children(model_dropdown)
             .children(effort_dropdown)

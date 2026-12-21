@@ -819,6 +819,7 @@ impl Render for Workbench {
                     .on_mouse_up(gpui::MouseButton::Left, cx.listener(|workbench, _, _, _| workbench.end_debug_toolbar_drag()))
             })
             .children(modal_editor)
+            .children(self.agent_chat_providers_modal(window, cx))
             .children(profile_icon_picker)
             // The quick input lives in the workbench container, inside the window border as the grid.
             .children(quick_input.map(|widget| webview_panels::over_webviews(div().absolute().left(px(inset)).top(px(inset)).child(widget))))
