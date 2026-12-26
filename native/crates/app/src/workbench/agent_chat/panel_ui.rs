@@ -384,8 +384,8 @@ impl Workbench {
             let (known_files, known_files_hash) = collect_conversation_file_paths(&messages);
             self.text_selection.begin(MARKDOWN_TEXTS);
             let md_style = MarkdownStyle {
-                font_size: 13.0,
-                line_height: 21.5,
+                font_size: 14.0,
+                line_height: 24.0,
                 foreground: rgba(COL_TEXT).into(),
                 link_foreground: rgba(COL_FILE).into(),
                 action_handler: Some(Self::open_agent_chat_link),
@@ -394,7 +394,7 @@ impl Workbench {
                 selectable: true,
                 code_font: None,
             };
-            let code_md_style = MarkdownStyle { font_size: 12.0, line_height: 18.0, ..md_style };
+            let code_md_style = MarkdownStyle { font_size: 12.5, line_height: 20.0, ..md_style };
             for (idx, msg) in messages.iter().enumerate() {
                 if msg.is_user {
                     let mut bubble = div()
@@ -425,7 +425,7 @@ impl Workbench {
                             while let Some(lb) = rest.find('[') {
                                 let before = &rest[..lb];
                                 if !before.trim().is_empty() {
-                                    row = row.child(div().text_size(px(13.)).text_color(fg_primary).child(before.to_string()));
+                                    row = row.child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(fg_primary).child(before.to_string()));
                                 }
                                 let after_lb = &rest[lb + 1..];
                                 if let Some(rb) = after_lb.find("](file:///") {
@@ -468,7 +468,7 @@ impl Workbench {
                                                 .child(icon_el)
                                                 .child(
                                                     div()
-                                                        .text_size(px(13.))
+                                                        .text_size(px(14.))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(rgba(0x6c8ae4ff))
                                                         .child(fname.to_string()),
@@ -478,11 +478,11 @@ impl Workbench {
                                         continue;
                                     }
                                 }
-                                row = row.child(div().text_size(px(13.)).text_color(fg_primary).child("["));
+                                row = row.child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(fg_primary).child("["));
                                 rest = after_lb;
                             }
                             if !rest.trim().is_empty() {
-                                row = row.child(div().text_size(px(13.)).text_color(fg_primary).child(rest.to_string()));
+                                row = row.child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(fg_primary).child(rest.to_string()));
                             }
                             bubble = bubble.child(row);
                         } else {
@@ -548,7 +548,7 @@ impl Workbench {
                                     support_html: false,
                                 });
                                 let asst_md = self.markdown_blocks(&format!("ai-asst-{idx}-t-{b_idx}"), &blocks, md_style, "", cx);
-                                card = card.child(div().cursor_text().child(asst_md));
+                                card = card.child(div().cursor_text().font_weight(FontWeight::MEDIUM).child(asst_md));
                             }
                             MdBlock::Code { lang, content } => {
                                 let fenced = format!("```{lang}\n{content}\n```");
@@ -1582,6 +1582,16 @@ impl Workbench {
                                             wb.agent_chat.mode_menu_open = false;
                                             wb.agent_chat.context_menu_open = false;
                                             wb.agent_chat.hovered_model = None;
+                                            if wb.agent_chat.model_menu_open {
+                                                let prov = wb.agent_chat.selected_provider.unwrap_or("").to_string();
+                                                if (prov == "deepseek" || prov == "openrouter")
+                                                    && !wb.agent_chat.live_balance_loading
+                                                    && (wb.agent_chat.live_balance.is_none()
+                                                        || now_unix_secs().saturating_sub(wb.agent_chat.live_balance_ts) > 60)
+                                                {
+                                                    wb.refresh_provider_balance_for(prov, cx);
+                                                }
+                                            }
                                             cx.notify();
                                         }))
                                         .child(self.provider_icon(active_model.brand, 14.))
@@ -2132,7 +2142,7 @@ impl Workbench {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .text_size(px(11.))
+                        .text_size(px(12.))
                         .text_color(fg_muted)
                         .cursor_pointer()
                         .hover(move |s| s.bg(bg_hover).text_color(fg_primary))
@@ -2184,7 +2194,7 @@ impl Workbench {
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(div().text_size(px(11.)).text_color(fg_primary).child(bal))
+                        .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(fg_primary).child(bal))
                         .child(
                             div()
                                 .id("model-menu-balance-refresh")
@@ -2209,7 +2219,7 @@ impl Workbench {
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .text_size(px(10.5))
+                        .text_size(px(12.))
                         .text_color(fg_muted)
                         .child(if is_gemini {
                             format!("{} tok (~${:.2}) today", format_tokens(tok.1 as u32), cost.1)

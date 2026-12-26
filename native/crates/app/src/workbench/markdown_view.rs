@@ -87,7 +87,7 @@ impl Workbench {
             }
             Block::Code { language, text } => self.markdown_code(language, text, model_language, style),
             Block::List { start, items } => {
-                let mut list = div().flex().flex_col().w_full().min_w_0().pl(px(20.));
+                let mut list = div().flex().flex_col().gap(px(4.)).w_full().min_w_0().pl(px(20.));
                 for (index, item) in items.iter().enumerate() {
                     let marker = match start {
                         Some(first) => format!("{}.", first + index as u64),

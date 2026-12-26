@@ -120,12 +120,20 @@ pub(super) fn is_dir_like_path(token: &str) -> bool {
     if token.contains('\\') {
         return token.ends_with('\\') || !is_known_file_ext(token);
     }
+    let first_seg = token.split('/').next().unwrap_or("");
+    let known_root = matches!(
+        first_seg,
+        "src" | "crates" | "native" | "upstream" | "port" | "docs" | "packages" | "apps"
+            | "lib" | "bin" | "tests" | "target" | "node_modules" | ".git" | ".rscode"
+            | "assets" | "config" | "scripts"
+    );
     let looks_like_path = token.starts_with('/')
         || token.starts_with("./")
         || token.starts_with("../")
         || token.starts_with("~/")
         || token.ends_with('/')
-        || segs >= 3;
+        || known_root
+        || std::path::Path::new(token).exists();
     looks_like_path && (token.ends_with('/') || !is_known_file_ext(token))
 }
 

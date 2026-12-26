@@ -49,7 +49,7 @@ fn ureq_err_to_string(err: ureq::Error) -> String {
 
 const COL_DIR: u32 = 0xE2C08DFF;
 const COL_FILE: u32 = 0x6C8AE4FF;
-const COL_TEXT: u32 = 0xE4E4E7FF;
+const COL_TEXT: u32 = 0xECECF0FF;
 
 use gpui::prelude::*;
 use gpui::{ClipboardItem, Context, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Window, div, img, px, rgba, svg};

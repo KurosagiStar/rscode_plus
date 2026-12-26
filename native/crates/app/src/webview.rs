@@ -115,7 +115,12 @@ pub struct Webview {
 /// The host page and its sibling resources. A Windows checkout reads the copy patched by build-exthost.
 /// copyAppFiles puts that same copy in the Windows package at the usual path.
 pub fn pre_dir(app_root: &Path) -> PathBuf {
-    pre_dir_on(app_root, OS)
+    let dir = pre_dir_on(app_root, OS);
+    if dir.exists() {
+        dir
+    } else {
+        app_root.join("src/vs/workbench/contrib/webview/browser/pre")
+    }
 }
 
 fn pre_dir_on(app_root: &Path, os: Os) -> PathBuf {
